@@ -43,4 +43,20 @@ pub enum AppError {
         addr: std::net::SocketAddr,
         message: String,
     },
+    #[error("unsupported torrent layout for disk output: {0}")]
+    UnsupportedLayout(String),
+    #[error("failed to prepare output path {path:?}: {source}")]
+    PrepareOutputPath {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to write output file {path:?}: {source}")]
+    WriteOutputFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("download failed: {0}")]
+    DownloadFailed(String),
 }

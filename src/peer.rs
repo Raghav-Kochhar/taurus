@@ -28,29 +28,28 @@ pub struct PeerSessionSummary {
 }
 
 #[derive(Debug)]
-pub struct PieceDownloadSummary {
+pub struct VerifiedPiece {
     pub session: PeerSessionSummary,
     pub piece_index: u32,
-    pub piece_length: usize,
+    pub data: Vec<u8>,
     pub block_count: usize,
-    pub piece_verified: bool,
 }
 
 pub struct PeerClient;
 
 impl PeerClient {
-    pub fn connect_and_download_first_piece(
+    pub fn connect_and_download_piece(
         addr: SocketAddr,
         meta: &TorrentMeta,
+        piece_index: u32,
         peer_id: [u8; 20],
-    ) -> Result<PieceDownloadSummary> {
+    ) -> Result<VerifiedPiece> {
         if meta.piece_count() == 0 {
             return Err(AppError::InvalidTorrent(
                 "torrent contains zero pieces".into(),
             ));
         }
 
-        let piece_index = 0_u32;
         let piece_size = meta.piece_size(piece_index)?;
         let expected_hash = meta.piece_hash(piece_index)?;
         let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
@@ -94,7 +93,7 @@ impl PeerClient {
             bitfield_len: None,
             observed_messages: 0,
         };
-        let mut peer_has_piece_zero = false;
+        let mut peer_has_target_piece = false;
 
         for _ in 0..MAX_INITIAL_MESSAGES {
             match Message::read_from(&mut stream) {
@@ -110,13 +109,13 @@ impl PeerClient {
                             session.have_count += 1;
                             session.peer_has_any_pieces = true;
                             if index == piece_index {
-                                peer_has_piece_zero = true;
+                                peer_has_target_piece = true;
                             }
                         }
                         Message::Bitfield(bitfield) => {
                             session.peer_has_any_pieces = bitfield.iter().any(|byte| *byte != 0);
                             session.bitfield_len = Some(bitfield.len());
-                            peer_has_piece_zero = bitfield_has_piece(&bitfield, piece_index);
+                            peer_has_target_piece = bitfield_has_piece(&bitfield, piece_index);
                         }
                         Message::Request { .. }
                         | Message::Piece { .. }
@@ -124,7 +123,7 @@ impl PeerClient {
                         | Message::Port(_) => {}
                     }
 
-                    if !session.sent_interested && peer_has_piece_zero {
+                    if !session.sent_interested && peer_has_target_piece {
                         Message::Interested.write_to(&mut stream).map_err(|err| {
                             AppError::PeerProtocol {
                                 addr,
@@ -134,7 +133,7 @@ impl PeerClient {
                         session.sent_interested = true;
                     }
 
-                    if session.sent_interested && !session.choked && peer_has_piece_zero {
+                    if session.sent_interested && !session.choked && peer_has_target_piece {
                         session.ready_for_requests = true;
                         let mut piece_data = Vec::with_capacity(piece_size as usize);
                         let mut block_count = 0_usize;
@@ -189,12 +188,11 @@ impl PeerClient {
                             });
                         }
 
-                        return Ok(PieceDownloadSummary {
+                        return Ok(VerifiedPiece {
                             session,
                             piece_index,
-                            piece_length: piece_data.len(),
+                            data: piece_data,
                             block_count,
-                            piece_verified: true,
                         });
                     }
                 }
@@ -212,10 +210,10 @@ impl PeerClient {
             }
         }
 
-        if !peer_has_piece_zero {
+        if !peer_has_target_piece {
             return Err(AppError::PeerProtocol {
                 addr,
-                message: "peer never advertised piece 0".into(),
+                message: format!("peer never advertised piece {piece_index}"),
             });
         }
 
@@ -293,19 +291,15 @@ impl PeerSessionSummary {
     }
 }
 
-impl PieceDownloadSummary {
+impl VerifiedPiece {
     pub fn render_summary(&self) -> String {
         let mut summary = self.session.render_summary();
         let _ = writeln!(&mut summary);
         let _ = writeln!(&mut summary, "piece_download: success");
         let _ = writeln!(&mut summary, "piece_index: {}", self.piece_index);
-        let _ = writeln!(&mut summary, "piece_length: {}", self.piece_length);
+        let _ = writeln!(&mut summary, "piece_length: {}", self.data.len());
         let _ = writeln!(&mut summary, "piece_blocks: {}", self.block_count);
-        let _ = writeln!(
-            &mut summary,
-            "piece_verified: {}",
-            if self.piece_verified { "yes" } else { "no" }
-        );
+        let _ = writeln!(&mut summary, "piece_verified: yes");
         summary.trim_end().to_owned()
     }
 }
