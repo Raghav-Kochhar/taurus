@@ -15,4 +15,21 @@ pub enum AppError {
     },
     #[error("invalid torrent metadata: {0}")]
     InvalidTorrent(String),
+    #[error("invalid bencode: {0}")]
+    InvalidBencode(String),
+    #[error("tracker URL is not supported: {0}")]
+    UnsupportedTrackerUrl(String),
+    #[error("failed to announce to tracker {url}: {source}")]
+    TrackerRequest {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("tracker returned HTTP {status} for {url}")]
+    TrackerHttpStatus {
+        url: String,
+        status: reqwest::StatusCode,
+    },
+    #[error("tracker reported failure: {0}")]
+    TrackerFailure(String),
 }

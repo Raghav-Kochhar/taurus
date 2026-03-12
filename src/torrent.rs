@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::bencode::parse_root_dict;
 use sha1::{Digest, Sha1};
 
 use crate::error::{AppError, Result};
@@ -39,18 +40,13 @@ impl TorrentMeta {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut parser = ParserState::new(bytes);
-        let root = parser.parse_root_dict()?;
-        parser.ensure_complete()?;
+        let root = parse_root_dict(bytes)?;
 
         let announce = root.get_required_bytes(b"announce")?;
         let announce = decode_utf8(announce, "announce")?;
 
         let info = root.get_required_dict(b"info")?;
-        let info_bytes = root
-            .info_raw
-            .ok_or_else(|| AppError::InvalidTorrent("missing raw info dictionary".into()))?;
-        let info_hash = Sha1::digest(info_bytes).into();
+        let info_hash = Sha1::digest(info.raw_value).into();
 
         let name = decode_utf8(info.get_required_bytes(b"name")?, "info.name")?;
         let piece_length = to_u32(info.get_required_int(b"piece length")?, "info.piece length")?;
@@ -193,226 +189,5 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} {}", UNITS[unit])
     } else {
         format!("{value:.2} {}", UNITS[unit])
-    }
-}
-
-#[derive(Debug)]
-enum Bencode<'a> {
-    Integer(i64),
-    Bytes(&'a [u8]),
-    List(Vec<Bencode<'a>>),
-    Dict(BencodeDict<'a>),
-}
-
-#[derive(Debug)]
-struct BencodeDict<'a> {
-    entries: Vec<(&'a [u8], Bencode<'a>)>,
-    info_raw: Option<&'a [u8]>,
-}
-
-impl<'a> Bencode<'a> {
-    fn as_bytes(&self) -> Option<&'a [u8]> {
-        match self {
-            Self::Bytes(bytes) => Some(bytes),
-            _ => None,
-        }
-    }
-
-    fn as_dict(&self) -> Option<&BencodeDict<'a>> {
-        match self {
-            Self::Dict(dict) => Some(dict),
-            _ => None,
-        }
-    }
-
-    fn as_list(&self) -> Option<&[Bencode<'a>]> {
-        match self {
-            Self::List(items) => Some(items),
-            _ => None,
-        }
-    }
-}
-
-impl<'a> BencodeDict<'a> {
-    fn get(&self, key: &[u8]) -> Option<&Bencode<'a>> {
-        self.entries
-            .iter()
-            .find_map(|(entry_key, value)| (*entry_key == key).then_some(value))
-    }
-
-    fn get_int(&self, key: &[u8]) -> Option<i64> {
-        match self.get(key) {
-            Some(Bencode::Integer(value)) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn get_required_bytes(&self, key: &[u8]) -> Result<&'a [u8]> {
-        self.get(key).and_then(Bencode::as_bytes).ok_or_else(|| {
-            AppError::InvalidTorrent(format!("missing bytes field {}", display_key(key)))
-        })
-    }
-
-    fn get_required_int(&self, key: &[u8]) -> Result<i64> {
-        self.get_int(key).ok_or_else(|| {
-            AppError::InvalidTorrent(format!("missing integer field {}", display_key(key)))
-        })
-    }
-
-    fn get_required_list(&self, key: &[u8]) -> Result<&[Bencode<'a>]> {
-        self.get(key).and_then(Bencode::as_list).ok_or_else(|| {
-            AppError::InvalidTorrent(format!("missing list field {}", display_key(key)))
-        })
-    }
-
-    fn get_required_dict(&self, key: &[u8]) -> Result<&BencodeDict<'a>> {
-        self.get(key).and_then(Bencode::as_dict).ok_or_else(|| {
-            AppError::InvalidTorrent(format!("missing dict field {}", display_key(key)))
-        })
-    }
-}
-
-fn display_key(key: &[u8]) -> String {
-    String::from_utf8_lossy(key).into_owned()
-}
-
-struct ParserState<'a> {
-    input: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ParserState<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        Self { input, pos: 0 }
-    }
-
-    fn ensure_complete(&self) -> Result<()> {
-        if self.pos == self.input.len() {
-            Ok(())
-        } else {
-            Err(AppError::InvalidTorrent(
-                "trailing bytes after root value".into(),
-            ))
-        }
-    }
-
-    fn parse_root_dict(&mut self) -> Result<BencodeDict<'a>> {
-        match self.parse_dict(true)? {
-            Bencode::Dict(dict) => Ok(dict),
-            _ => Err(AppError::InvalidTorrent(
-                "torrent root must be a dictionary".into(),
-            )),
-        }
-    }
-
-    fn parse_value(&mut self) -> Result<Bencode<'a>> {
-        let next = self.peek_byte()?;
-        match next {
-            b'i' => self.parse_integer(),
-            b'l' => self.parse_list(),
-            b'd' => self.parse_dict(false),
-            b'0'..=b'9' => self.parse_bytes(),
-            _ => Err(AppError::InvalidTorrent(format!(
-                "unexpected byte {} at offset {}",
-                next, self.pos
-            ))),
-        }
-    }
-
-    fn parse_integer(&mut self) -> Result<Bencode<'a>> {
-        self.expect_byte(b'i')?;
-        let start = self.pos;
-        while self.peek_byte()? != b'e' {
-            self.pos += 1;
-        }
-        let end = self.pos;
-        self.expect_byte(b'e')?;
-
-        let raw = std::str::from_utf8(&self.input[start..end]).map_err(|_| {
-            AppError::InvalidTorrent(format!("invalid integer encoding at offset {start}"))
-        })?;
-        let value = raw.parse::<i64>().map_err(|_| {
-            AppError::InvalidTorrent(format!("invalid integer value at offset {start}"))
-        })?;
-        Ok(Bencode::Integer(value))
-    }
-
-    fn parse_bytes(&mut self) -> Result<Bencode<'a>> {
-        let start = self.pos;
-        while matches!(self.peek_byte()?, b'0'..=b'9') {
-            self.pos += 1;
-        }
-        let len_raw = std::str::from_utf8(&self.input[start..self.pos]).map_err(|_| {
-            AppError::InvalidTorrent(format!("invalid string length at offset {start}"))
-        })?;
-        self.expect_byte(b':')?;
-        let len = len_raw.parse::<usize>().map_err(|_| {
-            AppError::InvalidTorrent(format!("invalid string length at offset {start}"))
-        })?;
-
-        let end = self.pos.checked_add(len).ok_or_else(|| {
-            AppError::InvalidTorrent("string length overflow while parsing torrent".into())
-        })?;
-        if end > self.input.len() {
-            return Err(AppError::InvalidTorrent(
-                "unexpected end of input while reading bytes".into(),
-            ));
-        }
-
-        let bytes = &self.input[self.pos..end];
-        self.pos = end;
-        Ok(Bencode::Bytes(bytes))
-    }
-
-    fn parse_list(&mut self) -> Result<Bencode<'a>> {
-        self.expect_byte(b'l')?;
-        let mut items = Vec::new();
-        while self.peek_byte()? != b'e' {
-            items.push(self.parse_value()?);
-        }
-        self.expect_byte(b'e')?;
-        Ok(Bencode::List(items))
-    }
-
-    fn parse_dict(&mut self, capture_info_raw: bool) -> Result<Bencode<'a>> {
-        self.expect_byte(b'd')?;
-        let mut entries = Vec::new();
-        let mut info_raw = None;
-
-        while self.peek_byte()? != b'e' {
-            let key = match self.parse_bytes()? {
-                Bencode::Bytes(bytes) => bytes,
-                _ => unreachable!(),
-            };
-            let value_start = self.pos;
-            let value = self.parse_value()?;
-            if capture_info_raw && key == b"info" {
-                info_raw = Some(&self.input[value_start..self.pos]);
-            }
-            entries.push((key, value));
-        }
-
-        self.expect_byte(b'e')?;
-        Ok(Bencode::Dict(BencodeDict { entries, info_raw }))
-    }
-
-    fn peek_byte(&self) -> Result<u8> {
-        self.input
-            .get(self.pos)
-            .copied()
-            .ok_or_else(|| AppError::InvalidTorrent("unexpected end of input".into()))
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<()> {
-        let found = self.peek_byte()?;
-        if found == expected {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(AppError::InvalidTorrent(format!(
-                "expected byte {expected} at offset {}, found {found}",
-                self.pos
-            )))
-        }
     }
 }
