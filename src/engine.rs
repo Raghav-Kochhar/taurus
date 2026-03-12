@@ -92,6 +92,7 @@ impl DownloadEngine {
         let meta = Arc::clone(&self.meta);
         let mut worker_senders = Vec::new();
         let mut worker_live = vec![true; sessions.len()];
+        let mut worker_busy = vec![false; sessions.len()];
 
         thread::scope(|scope| -> Result<()> {
             for (worker_id, session) in sessions.into_iter().enumerate() {
@@ -104,19 +105,13 @@ impl DownloadEngine {
             drop(result_tx);
 
             for worker_id in 0..worker_senders.len() {
-                if let Some(piece_index) = self.tracker.next_missing_piece() {
-                    self.tracker.mark_in_progress(piece_index)?;
-                    if worker_senders[worker_id]
-                        .send(WorkerCommand::Download(piece_index))
-                        .is_err()
-                    {
-                        worker_live[worker_id] = false;
-                        self.tracker.reset_missing(piece_index)?;
-                    }
-                } else {
-                    worker_live[worker_id] = false;
-                    let _ = worker_senders[worker_id].send(WorkerCommand::Shutdown);
-                }
+                dispatch_next_piece(
+                    &mut self.tracker,
+                    &worker_senders,
+                    &mut worker_live,
+                    &mut worker_busy,
+                    worker_id,
+                )?;
             }
 
             while self.tracker.completed_count() < self.tracker.total_count() {
@@ -131,37 +126,37 @@ impl DownloadEngine {
                         "all peer workers exited before the download completed".into(),
                     )
                 })?;
+                worker_busy[worker_result.worker_id] = false;
 
                 match worker_result.result {
                     Ok(piece) => {
                         let write_summary = self.write_piece(&piece)?;
                         self.tracker.mark_complete(piece.piece_index)?;
                         on_progress(self.render_progress(&piece, &write_summary));
-
-                        if let Some(next_piece) = self.tracker.next_missing_piece() {
-                            self.tracker.mark_in_progress(next_piece)?;
-                            if worker_senders[worker_result.worker_id]
-                                .send(WorkerCommand::Download(next_piece))
-                                .is_err()
-                            {
-                                worker_live[worker_result.worker_id] = false;
-                                self.tracker.reset_missing(next_piece)?;
-                            }
-                        } else if worker_live[worker_result.worker_id] {
-                            worker_live[worker_result.worker_id] = false;
-                            let _ = worker_senders[worker_result.worker_id]
-                                .send(WorkerCommand::Shutdown);
-                        }
                     }
                     Err(err) => {
-                        self.tracker.reset_missing(worker_result.piece_index)?;
-                        worker_live[worker_result.worker_id] = false;
-                        if !worker_live.iter().any(|live| *live) {
+                        if self.tracker.can_retry(worker_result.piece_index)? {
+                            self.tracker.reset_missing(worker_result.piece_index)?;
+                        } else {
+                            let attempts = self.tracker.attempts(worker_result.piece_index)?;
                             return Err(AppError::DownloadFailed(format!(
-                                "failed to download piece {}: {}",
-                                worker_result.piece_index, err
+                                "piece {} failed after {} attempts: {}",
+                                worker_result.piece_index, attempts, err
                             )));
                         }
+                        worker_live[worker_result.worker_id] = false;
+                    }
+                }
+
+                for worker_id in 0..worker_senders.len() {
+                    if worker_live[worker_id] && !worker_busy[worker_id] {
+                        dispatch_next_piece(
+                            &mut self.tracker,
+                            &worker_senders,
+                            &mut worker_live,
+                            &mut worker_busy,
+                            worker_id,
+                        )?;
                     }
                 }
             }
@@ -232,4 +227,31 @@ fn worker_loop(
             WorkerCommand::Shutdown => break,
         }
     }
+}
+
+fn dispatch_next_piece(
+    tracker: &mut PieceTracker,
+    worker_senders: &[mpsc::Sender<WorkerCommand>],
+    worker_live: &mut [bool],
+    worker_busy: &mut [bool],
+    worker_id: usize,
+) -> Result<()> {
+    if !worker_live[worker_id] || worker_busy[worker_id] {
+        return Ok(());
+    }
+
+    if let Some(piece_index) = tracker.next_missing_piece() {
+        tracker.mark_in_progress(piece_index)?;
+        if worker_senders[worker_id]
+            .send(WorkerCommand::Download(piece_index))
+            .is_err()
+        {
+            worker_live[worker_id] = false;
+            tracker.reset_missing(piece_index)?;
+        } else {
+            worker_busy[worker_id] = true;
+        }
+    }
+
+    Ok(())
 }
