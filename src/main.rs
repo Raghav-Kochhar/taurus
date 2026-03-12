@@ -50,11 +50,11 @@ fn run() -> Result<()> {
 
             println!();
             println!("download_start: {} pieces", meta.piece_count());
-            let mut engine = DownloadEngine::new(&meta, &response, announce.peer_id, &out)?;
-            while let Some(progress) = engine.download_next_with_progress()? {
+            let mut engine = DownloadEngine::new(meta, &response, announce.peer_id, &out)?;
+            engine.download_with_progress(|progress| {
                 println!();
                 println!("{progress}");
-            }
+            })?;
 
             println!();
             println!("{}", engine.summary().render_summary());

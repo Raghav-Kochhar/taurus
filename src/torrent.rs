@@ -6,7 +6,7 @@ use sha1::{Digest, Sha1};
 
 use crate::error::{AppError, Result};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TorrentMeta {
     pub announce: String,
     pub info_hash: [u8; 20],
@@ -17,13 +17,13 @@ pub struct TorrentMeta {
     pub file_layout: FileLayout,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum FileLayout {
     SingleFile { length: u64 },
     MultiFile { files: Vec<TorrentFile> },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TorrentFile {
     pub length: u64,
     pub path: PathBuf,
