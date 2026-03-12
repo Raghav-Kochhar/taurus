@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use cli::Command;
 use error::Result;
+use peer::PeerClient;
 use torrent::TorrentMeta;
 use tracker::{TrackerAnnounce, TrackerClient};
 
@@ -40,6 +41,32 @@ fn run() -> Result<()> {
             let response = tracker.announce(&meta.announce, &announce)?;
 
             println!("{}", response.render_summary());
+
+            if response.peers.is_empty() {
+                println!();
+                println!("peer_probe: skipped (tracker returned no peers)");
+                return Ok(());
+            }
+
+            let mut last_error = None;
+            for peer_addr in response.peers.iter().copied().take(5) {
+                match PeerClient::connect_and_probe(peer_addr, meta.info_hash, announce.peer_id) {
+                    Ok(summary) => {
+                        println!();
+                        println!("{}", summary.render_summary());
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        last_error = Some(err);
+                    }
+                }
+            }
+
+            println!();
+            println!("peer_probe: no reachable peer completed a handshake");
+            if let Some(err) = last_error {
+                println!("last_peer_error: {err}");
+            }
         }
     }
 

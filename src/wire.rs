@@ -1,1 +1,178 @@
-#![allow(dead_code)]
+use std::io::{self, Read, Write};
+
+use crate::error::{AppError, Result};
+
+const PSTR: &[u8] = b"BitTorrent protocol";
+const HANDSHAKE_LEN: usize = 68;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Handshake {
+    pub reserved: [u8; 8],
+    pub info_hash: [u8; 20],
+    pub peer_id: [u8; 20],
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum Message {
+    KeepAlive,
+    Choke,
+    Unchoke,
+    Interested,
+    NotInterested,
+    Have(u32),
+    Bitfield(Vec<u8>),
+    Request {
+        index: u32,
+        begin: u32,
+        length: u32,
+    },
+    Piece {
+        index: u32,
+        begin: u32,
+        block: Vec<u8>,
+    },
+    Cancel {
+        index: u32,
+        begin: u32,
+        length: u32,
+    },
+    Port(u16),
+}
+
+impl Handshake {
+    pub fn new(info_hash: [u8; 20], peer_id: [u8; 20]) -> Self {
+        Self {
+            reserved: [0; 8],
+            info_hash,
+            peer_id,
+        }
+    }
+
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let mut bytes = [0_u8; HANDSHAKE_LEN];
+        bytes[0] = PSTR.len() as u8;
+        bytes[1..20].copy_from_slice(PSTR);
+        bytes[20..28].copy_from_slice(&self.reserved);
+        bytes[28..48].copy_from_slice(&self.info_hash);
+        bytes[48..68].copy_from_slice(&self.peer_id);
+        writer
+            .write_all(&bytes)
+            .map_err(|err| AppError::InvalidTorrent(format!("failed to write handshake: {err}")))?;
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
+        let mut bytes = [0_u8; HANDSHAKE_LEN];
+        reader.read_exact(&mut bytes).map_err(map_io_as_bencode)?;
+
+        if bytes[0] as usize != PSTR.len() || &bytes[1..20] != PSTR {
+            return Err(AppError::InvalidBencode(
+                "peer returned invalid BitTorrent handshake header".into(),
+            ));
+        }
+
+        let mut reserved = [0_u8; 8];
+        reserved.copy_from_slice(&bytes[20..28]);
+        let mut info_hash = [0_u8; 20];
+        info_hash.copy_from_slice(&bytes[28..48]);
+        let mut peer_id = [0_u8; 20];
+        peer_id.copy_from_slice(&bytes[48..68]);
+
+        Ok(Self {
+            reserved,
+            info_hash,
+            peer_id,
+        })
+    }
+}
+
+impl Message {
+    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
+        let mut len_buf = [0_u8; 4];
+        reader.read_exact(&mut len_buf).map_err(map_io_as_bencode)?;
+        let len = u32::from_be_bytes(len_buf);
+        if len == 0 {
+            return Ok(Self::KeepAlive);
+        }
+
+        let payload_len = len as usize;
+        let mut payload = vec![0_u8; payload_len];
+        reader.read_exact(&mut payload).map_err(map_io_as_bencode)?;
+        let id = payload[0];
+        let body = &payload[1..];
+
+        match id {
+            0 if body.is_empty() => Ok(Self::Choke),
+            1 if body.is_empty() => Ok(Self::Unchoke),
+            2 if body.is_empty() => Ok(Self::Interested),
+            3 if body.is_empty() => Ok(Self::NotInterested),
+            4 => Ok(Self::Have(read_u32(body, "have")?)),
+            5 => Ok(Self::Bitfield(body.to_vec())),
+            6 => {
+                ensure_exact_len(body, 12, "request")?;
+                Ok(Self::Request {
+                    index: read_u32(&body[0..4], "request.index")?,
+                    begin: read_u32(&body[4..8], "request.begin")?,
+                    length: read_u32(&body[8..12], "request.length")?,
+                })
+            }
+            7 => {
+                ensure_min_len(body, 8, "piece")?;
+                Ok(Self::Piece {
+                    index: read_u32(&body[0..4], "piece.index")?,
+                    begin: read_u32(&body[4..8], "piece.begin")?,
+                    block: body[8..].to_vec(),
+                })
+            }
+            8 => {
+                ensure_exact_len(body, 12, "cancel")?;
+                Ok(Self::Cancel {
+                    index: read_u32(&body[0..4], "cancel.index")?,
+                    begin: read_u32(&body[4..8], "cancel.begin")?,
+                    length: read_u32(&body[8..12], "cancel.length")?,
+                })
+            }
+            9 => Ok(Self::Port(read_u16(body, "port")?)),
+            _ => Err(AppError::InvalidBencode(format!(
+                "unknown or malformed peer message id {id}"
+            ))),
+        }
+    }
+}
+
+fn read_u32(bytes: &[u8], field: &str) -> Result<u32> {
+    ensure_exact_len(bytes, 4, field)?;
+    Ok(u32::from_be_bytes(
+        bytes.try_into().expect("length checked"),
+    ))
+}
+
+fn read_u16(bytes: &[u8], field: &str) -> Result<u16> {
+    ensure_exact_len(bytes, 2, field)?;
+    Ok(u16::from_be_bytes(
+        bytes.try_into().expect("length checked"),
+    ))
+}
+
+fn ensure_min_len(bytes: &[u8], min_len: usize, field: &str) -> Result<()> {
+    if bytes.len() < min_len {
+        return Err(AppError::InvalidBencode(format!(
+            "{field} payload must be at least {min_len} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_exact_len(bytes: &[u8], len: usize, field: &str) -> Result<()> {
+    if bytes.len() != len {
+        return Err(AppError::InvalidBencode(format!(
+            "{field} payload must be exactly {len} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn map_io_as_bencode(err: io::Error) -> AppError {
+    AppError::InvalidBencode(format!("peer I/O failed: {err}"))
+}

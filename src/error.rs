@@ -32,4 +32,15 @@ pub enum AppError {
     },
     #[error("tracker reported failure: {0}")]
     TrackerFailure(String),
+    #[error("failed to connect to peer {addr}: {source}")]
+    PeerConnect {
+        addr: std::net::SocketAddr,
+        #[source]
+        source: io::Error,
+    },
+    #[error("peer protocol error from {addr}: {message}")]
+    PeerProtocol {
+        addr: std::net::SocketAddr,
+        message: String,
+    },
 }
