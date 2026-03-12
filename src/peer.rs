@@ -183,7 +183,12 @@ impl PeerSession {
     fn bootstrap(&mut self) -> Result<()> {
         for _ in 0..MAX_INITIAL_MESSAGES {
             match Message::read_from(&mut self.stream) {
-                Ok(message) => self.handle_message(message),
+                Ok(message) => {
+                    self.handle_message(message);
+                    if self.availability.has_any_pieces() || !self.choked {
+                        break;
+                    }
+                }
                 Err(AppError::InvalidBencode(message))
                     if is_timeout_message(&message) || is_would_block_message(&message) =>
                 {
@@ -476,7 +481,7 @@ fn is_timeout_message(message: &str) -> bool {
 
 fn is_would_block_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    lower.contains("would block")
+    lower.contains("would block") || lower.contains("resource temporarily unavailable")
 }
 
 fn bitfield_has_piece(bitfield: &[u8], piece_index: u32) -> bool {

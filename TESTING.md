@@ -1,0 +1,65 @@
+# Testing torrent-cli
+
+## Automated tests
+
+Run the full repo-contained test suite with:
+
+```bash
+cargo test
+```
+
+This suite does not require internet access, Docker, or externally installed tracker/client binaries.
+
+It covers:
+
+- bencode parsing edge cases
+- torrent metadata parsing and `info_hash` correctness
+- wire message encode/decode round-trips
+- piece tracker state transitions and retry accounting
+- fake HTTP tracker announce behavior
+- fake peer protocol behavior
+- engine scheduling, retry, reassignment, and disk writes
+
+## Manual validation
+
+The current client can only be expected to work with:
+
+- `.torrent` files
+- single-file torrents for disk output
+- HTTP/HTTPS trackers
+
+A safe manual validation flow is:
+
+1. Pick a small single-file torrent you are allowed to download.
+2. Run the client against it:
+
+```bash
+cargo run -- download ./example.torrent --out ./downloads
+```
+
+3. Confirm:
+   - tracker announce succeeds
+   - piece progress lines appear
+   - the output file is created
+   - the final output content matches the expected file
+
+## Optional manual interoperability checks
+
+These are useful, but intentionally not required by the repo test suite:
+
+- local tracker harnesses such as `bittorrent-tracker` or `opentracker`
+- reference clients such as Transmission or a libtorrent-based client
+- external diagnostics such as TORRENTDYNE
+
+Use these to compare behavior and capture interoperability bugs against real implementations.
+
+## Current limitations
+
+Keep these in mind while interpreting failures:
+
+- no multi-file torrent output
+- no magnet support
+- no UDP tracker support
+- no resume support
+- no seeding support
+- limited swarm robustness compared with mature clients

@@ -237,3 +237,113 @@ fn write_frame<W: Write>(writer: &mut W, id: Option<u8>, payload: &[u8]) -> Resu
     writer.flush().map_err(map_io_as_bencode)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::{Handshake, Message};
+
+    #[test]
+    fn handshake_round_trips() {
+        let handshake = Handshake::new([1; 20], [2; 20]);
+        let mut buffer = Vec::new();
+        handshake.write_to(&mut buffer).unwrap();
+
+        let decoded = Handshake::read_from(&mut Cursor::new(buffer)).unwrap();
+        assert_eq!(decoded.info_hash, [1; 20]);
+        assert_eq!(decoded.peer_id, [2; 20]);
+    }
+
+    #[test]
+    fn message_round_trips() {
+        let messages = vec![
+            Message::KeepAlive,
+            Message::Interested,
+            Message::Have(7),
+            Message::Bitfield(vec![0b1010_0000]),
+            Message::Request {
+                index: 1,
+                begin: 2,
+                length: 3,
+            },
+            Message::Piece {
+                index: 4,
+                begin: 5,
+                block: vec![6, 7, 8],
+            },
+            Message::Cancel {
+                index: 9,
+                begin: 10,
+                length: 11,
+            },
+            Message::Port(6881),
+        ];
+
+        for message in messages {
+            let mut buffer = Vec::new();
+            message.write_to(&mut buffer).unwrap();
+            let decoded = Message::read_from(&mut Cursor::new(buffer)).unwrap();
+            match (message, decoded) {
+                (Message::KeepAlive, Message::KeepAlive)
+                | (Message::Interested, Message::Interested) => {}
+                (Message::Have(expected), Message::Have(actual)) => assert_eq!(expected, actual),
+                (Message::Bitfield(expected), Message::Bitfield(actual)) => {
+                    assert_eq!(expected, actual)
+                }
+                (
+                    Message::Request {
+                        index: ei,
+                        begin: eb,
+                        length: el,
+                    },
+                    Message::Request {
+                        index: ai,
+                        begin: ab,
+                        length: al,
+                    },
+                ) => assert_eq!((ei, eb, el), (ai, ab, al)),
+                (
+                    Message::Piece {
+                        index: ei,
+                        begin: eb,
+                        block: eblock,
+                    },
+                    Message::Piece {
+                        index: ai,
+                        begin: ab,
+                        block: ablock,
+                    },
+                ) => assert_eq!((ei, eb, eblock), (ai, ab, ablock)),
+                (
+                    Message::Cancel {
+                        index: ei,
+                        begin: eb,
+                        length: el,
+                    },
+                    Message::Cancel {
+                        index: ai,
+                        begin: ab,
+                        length: al,
+                    },
+                ) => assert_eq!((ei, eb, el), (ai, ab, al)),
+                (Message::Port(expected), Message::Port(actual)) => assert_eq!(expected, actual),
+                other => panic!("mismatch: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_request_payload() {
+        let bytes = [0, 0, 0, 5, 6, 0, 0, 0, 1];
+        let err = Message::read_from(&mut Cursor::new(bytes)).unwrap_err().to_string();
+        assert!(err.contains("request payload"));
+    }
+
+    #[test]
+    fn rejects_unknown_message_id() {
+        let bytes = [0, 0, 0, 1, 99];
+        let err = Message::read_from(&mut Cursor::new(bytes)).unwrap_err().to_string();
+        assert!(err.contains("unknown or malformed"));
+    }
+}

@@ -241,3 +241,45 @@ impl<'a> ParserState<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_root_dict;
+
+    #[test]
+    fn parses_nested_dictionary_fields() {
+        let root = parse_root_dict(b"d3:bar4:spam3:fooi42e4:listl3:one3:twoee").unwrap();
+
+        assert_eq!(root.get_required_bytes(b"bar").unwrap(), b"spam");
+        assert_eq!(root.get_required_int(b"foo").unwrap(), 42);
+        let list = root.get_required_list(b"list").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].as_bytes().unwrap(), b"one");
+        assert_eq!(list[1].as_bytes().unwrap(), b"two");
+    }
+
+    #[test]
+    fn rejects_non_dictionary_roots() {
+        let err = parse_root_dict(b"l4:spame").unwrap_err().to_string();
+        assert!(err.contains("root value must be a dictionary"));
+    }
+
+    #[test]
+    fn rejects_trailing_bytes() {
+        let err = parse_root_dict(b"d3:foo3:barejunk").unwrap_err().to_string();
+        assert!(err.contains("trailing bytes"));
+    }
+
+    #[test]
+    fn rejects_truncated_bytestrings() {
+        let err = parse_root_dict(b"d3:foo5:bare").unwrap_err().to_string();
+        assert!(err.contains("unexpected end of input"));
+    }
+
+    #[test]
+    fn reports_missing_required_fields() {
+        let root = parse_root_dict(b"d3:foo3:bare").unwrap();
+        let err = root.get_required_int(b"missing").unwrap_err().to_string();
+        assert!(err.contains("missing integer field missing"));
+    }
+}

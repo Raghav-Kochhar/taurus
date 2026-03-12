@@ -1,21 +1,10 @@
-mod bencode;
-mod cli;
-mod disk;
-mod engine;
-mod error;
-mod peer;
-mod pieces;
-mod torrent;
-mod tracker;
-mod wire;
-
 use std::process::ExitCode;
 
-use cli::Command;
-use engine::DownloadEngine;
-use error::Result;
-use torrent::TorrentMeta;
-use tracker::{TrackerAnnounce, TrackerClient};
+use torrent_cli::cli::{self, Command};
+use torrent_cli::engine::DownloadEngine;
+use torrent_cli::error::Result;
+use torrent_cli::torrent::TorrentMeta;
+use torrent_cli::tracker::{TrackerAnnounce, TrackerClient};
 
 fn main() -> ExitCode {
     match run() {

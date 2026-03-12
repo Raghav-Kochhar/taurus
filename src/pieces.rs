@@ -90,3 +90,69 @@ impl PieceTracker {
         Ok(index)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use sha1::{Digest, Sha1};
+
+    use crate::torrent::TorrentMeta;
+
+    use super::{PieceStatus, PieceTracker};
+
+    fn meta() -> TorrentMeta {
+        let mut pieces = Vec::new();
+        for chunk in [b"abcd".as_slice(), b"efgh".as_slice(), b"ijk".as_slice()] {
+            pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let mut torrent =
+            b"d8:announce19:http://tracker.test4:infod6:lengthi11e4:name10:sample.bin12:piece lengthi4e6:pieces60:"
+                .to_vec();
+        torrent.extend_from_slice(&pieces);
+        torrent.push(b'e');
+        torrent.push(b'e');
+        TorrentMeta::from_bytes(&torrent).unwrap()
+    }
+
+    #[test]
+    fn tracks_missing_in_progress_and_complete() {
+        let meta = meta();
+        let mut tracker = PieceTracker::new(&meta);
+
+        assert_eq!(tracker.next_missing_piece(), Some(0));
+        tracker.mark_in_progress(0).unwrap();
+        assert_eq!(tracker.next_missing_piece(), Some(1));
+        tracker.mark_complete(0).unwrap();
+        assert_eq!(tracker.completed_count(), 1);
+    }
+
+    #[test]
+    fn counts_attempts_and_limits_retries() {
+        let meta = meta();
+        let mut tracker = PieceTracker::new(&meta);
+
+        for expected_attempt in 1..=3 {
+            tracker.mark_in_progress(0).unwrap();
+            assert_eq!(tracker.attempts(0).unwrap(), expected_attempt);
+            if expected_attempt < 3 {
+                assert!(tracker.can_retry(0).unwrap());
+                tracker.reset_missing(0).unwrap();
+            }
+        }
+
+        assert!(!tracker.can_retry(0).unwrap());
+    }
+
+    #[test]
+    fn rejects_invalid_indices() {
+        let meta = meta();
+        let mut tracker = PieceTracker::new(&meta);
+
+        let err = tracker.mark_complete(99).unwrap_err().to_string();
+        assert!(err.contains("out of range"));
+    }
+
+    #[test]
+    fn enum_is_stable_for_tests() {
+        assert_eq!(PieceStatus::Missing, PieceStatus::Missing);
+    }
+}
