@@ -16,6 +16,9 @@ pub struct PeerSessionSummary {
     pub supports_extensions: bool,
     pub choked: bool,
     pub interested: bool,
+    pub sent_interested: bool,
+    pub ready_for_requests: bool,
+    pub peer_has_any_pieces: bool,
     pub have_count: usize,
     pub bitfield_len: Option<usize>,
     pub observed_messages: usize,
@@ -63,11 +66,15 @@ impl PeerClient {
             supports_extensions: handshake.reserved[5] & 0x10 != 0,
             choked: true,
             interested: false,
+            sent_interested: false,
+            ready_for_requests: false,
+            peer_has_any_pieces: false,
             have_count: 0,
             bitfield_len: None,
             observed_messages: 0,
         };
 
+        let mut sent_interested = false;
         for _ in 0..MAX_INITIAL_MESSAGES {
             match Message::read_from(&mut stream) {
                 Ok(message) => {
@@ -78,12 +85,34 @@ impl PeerClient {
                         Message::Unchoke => summary.choked = false,
                         Message::Interested => summary.interested = true,
                         Message::NotInterested => summary.interested = false,
-                        Message::Have(_) => summary.have_count += 1,
-                        Message::Bitfield(bitfield) => summary.bitfield_len = Some(bitfield.len()),
+                        Message::Have(_) => {
+                            summary.have_count += 1;
+                            summary.peer_has_any_pieces = true;
+                        }
+                        Message::Bitfield(bitfield) => {
+                            summary.peer_has_any_pieces = bitfield.iter().any(|byte| *byte != 0);
+                            summary.bitfield_len = Some(bitfield.len());
+                        }
                         Message::Request { .. }
                         | Message::Piece { .. }
                         | Message::Cancel { .. }
                         | Message::Port(_) => {}
+                    }
+
+                    if !sent_interested && summary.peer_has_any_pieces {
+                        Message::Interested.write_to(&mut stream).map_err(|err| {
+                            AppError::PeerProtocol {
+                                addr,
+                                message: err.to_string(),
+                            }
+                        })?;
+                        sent_interested = true;
+                        summary.sent_interested = true;
+                    }
+
+                    if sent_interested && !summary.choked {
+                        summary.ready_for_requests = true;
+                        break;
                     }
                 }
                 Err(AppError::InvalidBencode(message))
@@ -131,6 +160,25 @@ impl PeerSessionSummary {
             &mut summary,
             "peer_interested: {}",
             if self.interested { "yes" } else { "no" }
+        );
+        let _ = writeln!(
+            &mut summary,
+            "sent_interested: {}",
+            if self.sent_interested { "yes" } else { "no" }
+        );
+        let _ = writeln!(
+            &mut summary,
+            "peer_has_any_pieces: {}",
+            if self.peer_has_any_pieces {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+        let _ = writeln!(
+            &mut summary,
+            "ready_for_requests: {}",
+            if self.ready_for_requests { "yes" } else { "no" }
         );
         let _ = writeln!(&mut summary, "have_messages: {}", self.have_count);
         if let Some(bitfield_len) = self.bitfield_len {

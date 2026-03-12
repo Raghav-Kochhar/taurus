@@ -88,6 +88,52 @@ impl Handshake {
 }
 
 impl Message {
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
+        match self {
+            Self::KeepAlive => write_frame(writer, None, &[]),
+            Self::Choke => write_frame(writer, Some(0), &[]),
+            Self::Unchoke => write_frame(writer, Some(1), &[]),
+            Self::Interested => write_frame(writer, Some(2), &[]),
+            Self::NotInterested => write_frame(writer, Some(3), &[]),
+            Self::Have(index) => write_frame(writer, Some(4), &index.to_be_bytes()),
+            Self::Bitfield(bitfield) => write_frame(writer, Some(5), bitfield),
+            Self::Request {
+                index,
+                begin,
+                length,
+            } => {
+                let mut payload = Vec::with_capacity(12);
+                payload.extend_from_slice(&index.to_be_bytes());
+                payload.extend_from_slice(&begin.to_be_bytes());
+                payload.extend_from_slice(&length.to_be_bytes());
+                write_frame(writer, Some(6), &payload)
+            }
+            Self::Piece {
+                index,
+                begin,
+                block,
+            } => {
+                let mut payload = Vec::with_capacity(8 + block.len());
+                payload.extend_from_slice(&index.to_be_bytes());
+                payload.extend_from_slice(&begin.to_be_bytes());
+                payload.extend_from_slice(block);
+                write_frame(writer, Some(7), &payload)
+            }
+            Self::Cancel {
+                index,
+                begin,
+                length,
+            } => {
+                let mut payload = Vec::with_capacity(12);
+                payload.extend_from_slice(&index.to_be_bytes());
+                payload.extend_from_slice(&begin.to_be_bytes());
+                payload.extend_from_slice(&length.to_be_bytes());
+                write_frame(writer, Some(8), &payload)
+            }
+            Self::Port(port) => write_frame(writer, Some(9), &port.to_be_bytes()),
+        }
+    }
+
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
         let mut len_buf = [0_u8; 4];
         reader.read_exact(&mut len_buf).map_err(map_io_as_bencode)?;
@@ -175,4 +221,19 @@ fn ensure_exact_len(bytes: &[u8], len: usize, field: &str) -> Result<()> {
 
 fn map_io_as_bencode(err: io::Error) -> AppError {
     AppError::InvalidBencode(format!("peer I/O failed: {err}"))
+}
+
+fn write_frame<W: Write>(writer: &mut W, id: Option<u8>, payload: &[u8]) -> Result<()> {
+    let len = payload.len() + usize::from(id.is_some());
+    let frame_len = u32::try_from(len)
+        .map_err(|_| AppError::InvalidBencode("peer frame too large to encode".into()))?;
+    writer
+        .write_all(&frame_len.to_be_bytes())
+        .map_err(map_io_as_bencode)?;
+    if let Some(id) = id {
+        writer.write_all(&[id]).map_err(map_io_as_bencode)?;
+    }
+    writer.write_all(payload).map_err(map_io_as_bencode)?;
+    writer.flush().map_err(map_io_as_bencode)?;
+    Ok(())
 }
