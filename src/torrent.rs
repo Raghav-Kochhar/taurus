@@ -141,6 +141,45 @@ impl TorrentMeta {
 
         summary.trim_end().to_owned()
     }
+
+    pub fn piece_count(&self) -> usize {
+        self.piece_hashes.len()
+    }
+
+    pub fn piece_size(&self, piece_index: u32) -> Result<u32> {
+        let piece_index = usize::try_from(piece_index)
+            .map_err(|_| AppError::InvalidTorrent("piece index does not fit usize".into()))?;
+        if piece_index >= self.piece_hashes.len() {
+            return Err(AppError::InvalidTorrent(format!(
+                "piece index {piece_index} is out of range"
+            )));
+        }
+
+        let last_piece_index = self.piece_hashes.len() - 1;
+        if piece_index < last_piece_index {
+            return Ok(self.piece_length);
+        }
+
+        let full_pieces = u64::try_from(last_piece_index)
+            .map_err(|_| AppError::InvalidTorrent("piece count does not fit u64".into()))?;
+        let consumed = full_pieces
+            .checked_mul(u64::from(self.piece_length))
+            .ok_or_else(|| AppError::InvalidTorrent("piece size calculation overflowed".into()))?;
+        let remaining = self
+            .total_length
+            .checked_sub(consumed)
+            .ok_or_else(|| AppError::InvalidTorrent("piece size underflow".into()))?;
+        u32::try_from(remaining)
+            .map_err(|_| AppError::InvalidTorrent("last piece size does not fit into u32".into()))
+    }
+
+    pub fn piece_hash(&self, piece_index: u32) -> Result<[u8; 20]> {
+        let piece_index = usize::try_from(piece_index)
+            .map_err(|_| AppError::InvalidTorrent("piece index does not fit usize".into()))?;
+        self.piece_hashes.get(piece_index).copied().ok_or_else(|| {
+            AppError::InvalidTorrent(format!("piece index {piece_index} is out of range"))
+        })
+    }
 }
 
 fn parse_piece_hashes(raw: &[u8]) -> Result<Vec<[u8; 20]>> {

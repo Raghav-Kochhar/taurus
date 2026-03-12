@@ -50,7 +50,11 @@ fn run() -> Result<()> {
 
             let mut last_error = None;
             for peer_addr in response.peers.iter().copied().take(5) {
-                match PeerClient::connect_and_probe(peer_addr, meta.info_hash, announce.peer_id) {
+                match PeerClient::connect_and_download_first_piece(
+                    peer_addr,
+                    &meta,
+                    announce.peer_id,
+                ) {
                     Ok(summary) => {
                         println!();
                         println!("{}", summary.render_summary());
@@ -63,7 +67,7 @@ fn run() -> Result<()> {
             }
 
             println!();
-            println!("peer_probe: no reachable peer completed a handshake");
+            println!("piece_download: no reachable peer completed the first piece download");
             if let Some(err) = last_error {
                 println!("last_peer_error: {err}");
             }
