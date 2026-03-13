@@ -10,6 +10,7 @@ use reqwest::Url;
 use reqwest::blocking::Client;
 
 use crate::bencode::parse_root_dict;
+use crate::diagnostics::Diagnostics;
 use crate::error::{AppError, Result};
 use crate::torrent::TorrentMeta;
 
@@ -19,6 +20,8 @@ const UDP_PROTOCOL_ID: i64 = 0x41727101980;
 const UDP_ACTION_CONNECT: i32 = 0;
 const UDP_ACTION_ANNOUNCE: i32 = 1;
 const UDP_TIMEOUT: Duration = Duration::from_secs(3);
+const STARTUP_TARGET_PEERS: usize = 60;
+const STARTUP_TARGET_TRACKERS: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct TrackerAnnounce {
@@ -107,6 +110,34 @@ impl TrackerClient {
         meta: &TorrentMeta,
         request: &TrackerAnnounce,
     ) -> Result<TrackerResponse> {
+        self.announce_all_with_diagnostics(meta, request, Diagnostics::disabled())
+    }
+
+    pub fn announce_startup_with_diagnostics(
+        &self,
+        meta: &TorrentMeta,
+        request: &TrackerAnnounce,
+        diagnostics: Diagnostics,
+    ) -> Result<TrackerResponse> {
+        self.announce_with_policy(meta, request, diagnostics, true)
+    }
+
+    pub fn announce_all_with_diagnostics(
+        &self,
+        meta: &TorrentMeta,
+        request: &TrackerAnnounce,
+        diagnostics: Diagnostics,
+    ) -> Result<TrackerResponse> {
+        self.announce_with_policy(meta, request, diagnostics, false)
+    }
+
+    fn announce_with_policy(
+        &self,
+        meta: &TorrentMeta,
+        request: &TrackerAnnounce,
+        diagnostics: Diagnostics,
+        startup_mode: bool,
+    ) -> Result<TrackerResponse> {
         let endpoints = meta
             .trackers
             .iter()
@@ -121,20 +152,63 @@ impl TrackerClient {
 
         for endpoint in endpoints {
             match endpoint {
-                Ok(endpoint) => match self.announce_endpoint(&endpoint, request) {
-                    Ok(response) => {
-                        if interval.is_none() {
-                            interval = response.interval;
-                        }
-                        successful_trackers.push(endpoint.display().to_owned());
-                        for peer in response.peers {
-                            if seen_peers.insert(peer) {
-                                peers.push(peer);
+                Ok(endpoint) => {
+                    let started = std::time::Instant::now();
+                    diagnostics.emit(
+                        "tracker_attempt",
+                        format!("scheme={} url={}", endpoint.scheme(), endpoint.display()),
+                    );
+                    match self.announce_endpoint(&endpoint, request, diagnostics) {
+                        Ok(response) => {
+                            diagnostics.emit(
+                                "tracker_success",
+                                format!(
+                                    "scheme={} url={} peers={} elapsed_ms={:.1}",
+                                    endpoint.scheme(),
+                                    endpoint.display(),
+                                    response.peers.len(),
+                                    started.elapsed().as_secs_f64() * 1000.0
+                                ),
+                            );
+                            if interval.is_none() {
+                                interval = response.interval;
+                            }
+                            successful_trackers.push(endpoint.display().to_owned());
+                            for peer in response.peers {
+                                if seen_peers.insert(peer) {
+                                    peers.push(peer);
+                                }
                             }
                         }
+                        Err(err) => {
+                            diagnostics.emit(
+                                "tracker_failure",
+                                format!(
+                                    "scheme={} url={} elapsed_ms={:.1} error={}",
+                                    endpoint.scheme(),
+                                    endpoint.display(),
+                                    started.elapsed().as_secs_f64() * 1000.0,
+                                    err
+                                ),
+                            );
+                            failures.push(err.to_string());
+                        }
                     }
-                    Err(err) => failures.push(err.to_string()),
-                },
+                    if startup_mode
+                        && successful_trackers.len() >= STARTUP_TARGET_TRACKERS
+                        && peers.len() >= STARTUP_TARGET_PEERS
+                    {
+                        diagnostics.emit(
+                            "tracker_startup_budget_met",
+                            format!(
+                                "successful_trackers={} peers={}",
+                                successful_trackers.len(),
+                                peers.len()
+                            ),
+                        );
+                        break;
+                    }
+                }
                 Err(err) => failures.push(err.to_string()),
             }
         }
@@ -157,10 +231,13 @@ impl TrackerClient {
         &self,
         endpoint: &TrackerEndpoint,
         request: &TrackerAnnounce,
+        diagnostics: Diagnostics,
     ) -> Result<TrackerResponse> {
         match endpoint {
-            TrackerEndpoint::Http(url) => self.announce_http(url, request),
-            TrackerEndpoint::Udp { url, addr } => self.announce_udp(url, *addr, request),
+            TrackerEndpoint::Http(url) => self.announce_http(url, request, diagnostics),
+            TrackerEndpoint::Udp { url, addr } => {
+                self.announce_udp(url, *addr, request, diagnostics)
+            }
         }
     }
 
@@ -168,6 +245,7 @@ impl TrackerClient {
         &self,
         announce_url: &Url,
         request: &TrackerAnnounce,
+        diagnostics: Diagnostics,
     ) -> Result<TrackerResponse> {
         let url = build_announce_url(announce_url.as_str(), request);
         let response = self
@@ -193,7 +271,7 @@ impl TrackerClient {
                 url: announce_url.as_str().to_owned(),
                 source,
             })?;
-        parse_tracker_response(&body)
+        parse_tracker_response_with_diagnostics(&body, diagnostics)
     }
 
     fn announce_udp(
@@ -201,6 +279,7 @@ impl TrackerClient {
         announce_url: &str,
         tracker_addr: SocketAddr,
         request: &TrackerAnnounce,
+        diagnostics: Diagnostics,
     ) -> Result<TrackerResponse> {
         let socket = bind_udp_socket(tracker_addr)?;
         socket
@@ -218,8 +297,19 @@ impl TrackerClient {
 
         let connection_id = udp_connect(&socket, tracker_addr, announce_url)
             .or_else(|_| udp_connect(&socket, tracker_addr, announce_url))?;
-        udp_announce(&socket, tracker_addr, announce_url, connection_id, request)
-            .or_else(|_| udp_announce(&socket, tracker_addr, announce_url, connection_id, request))
+        let response = udp_announce(&socket, tracker_addr, announce_url, connection_id, request)
+            .or_else(|_| {
+                udp_announce(&socket, tracker_addr, announce_url, connection_id, request)
+            })?;
+        diagnostics.emit(
+            "tracker_response",
+            format!(
+                "scheme=udp formats=compact_v4 peers={} interval={}",
+                response.peers.len(),
+                response.interval.unwrap_or_default()
+            ),
+        );
+        Ok(response)
     }
 }
 
@@ -228,6 +318,14 @@ impl TrackerEndpoint {
         match self {
             Self::Http(url) => url.as_str(),
             Self::Udp { url, .. } => url.as_str(),
+        }
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        match self {
+            Self::Http(url) if url.scheme() == "https" => "https",
+            Self::Http(_) => "http",
+            Self::Udp { .. } => "udp",
         }
     }
 }
@@ -373,7 +471,15 @@ fn udp_announce(
     })
 }
 
+#[cfg(test)]
 fn parse_tracker_response(body: &[u8]) -> Result<TrackerResponse> {
+    parse_tracker_response_with_diagnostics(body, Diagnostics::disabled())
+}
+
+fn parse_tracker_response_with_diagnostics(
+    body: &[u8],
+    diagnostics: Diagnostics,
+) -> Result<TrackerResponse> {
     let root = parse_root_dict(body)?;
 
     if let Some(failure) = root
@@ -394,17 +500,20 @@ fn parse_tracker_response(body: &[u8]) -> Result<TrackerResponse> {
         .transpose()?;
 
     let mut peers = Vec::new();
+    let mut formats = Vec::new();
     if let Some(raw_peers) = root.get(b"peers") {
         match raw_peers {
             peers_value if peers_value.as_bytes().is_some() => {
                 peers.extend(parse_compact_peers_v4(
                     peers_value.as_bytes().expect("checked above"),
                 )?);
+                formats.push("compact_v4");
             }
             peers_value if peers_value.as_list().is_some() => {
                 peers.extend(parse_peer_list(
                     peers_value.as_list().expect("checked above"),
                 )?);
+                formats.push("list");
             }
             _ => {
                 return Err(AppError::InvalidBencode(
@@ -419,13 +528,21 @@ fn parse_tracker_response(body: &[u8]) -> Result<TrackerResponse> {
             AppError::InvalidBencode("tracker peers6 field must be compact bytes".into())
         })?;
         peers.extend(parse_compact_peers_v6(peers6)?);
+        formats.push("compact_v6");
     }
 
-    if peers.is_empty() {
-        return Err(AppError::InvalidBencode(
-            "tracker response missing peers field".into(),
-        ));
-    }
+    diagnostics.emit(
+        "tracker_response",
+        format!(
+            "formats={} peers={}",
+            if formats.is_empty() {
+                "unknown".to_string()
+            } else {
+                formats.join(",")
+            },
+            peers.len()
+        ),
+    );
 
     Ok(TrackerResponse {
         interval,

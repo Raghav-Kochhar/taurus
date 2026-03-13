@@ -11,6 +11,7 @@ use crate::error::{AppError, Result};
 pub struct TorrentMeta {
     pub announce: String,
     pub trackers: Vec<String>,
+    pub web_seeds: Vec<String>,
     pub info_hash: [u8; 20],
     pub piece_length: u32,
     pub piece_hashes: Vec<[u8; 20]>,
@@ -47,6 +48,7 @@ impl TorrentMeta {
         let announce = root.get_required_bytes(b"announce")?;
         let announce = decode_utf8(announce, "announce")?;
         let trackers = parse_trackers(&root, &announce)?;
+        let web_seeds = parse_web_seeds(&root)?;
 
         let info = root.get_required_dict(b"info")?;
         let info_hash = Sha1::digest(info.raw_value).into();
@@ -106,6 +108,7 @@ impl TorrentMeta {
         Ok(Self {
             announce,
             trackers,
+            web_seeds,
             info_hash,
             piece_length,
             piece_hashes,
@@ -131,6 +134,7 @@ impl TorrentMeta {
         let _ = writeln!(&mut summary, "name: {}", self.name);
         let _ = writeln!(&mut summary, "primary_tracker: {}", self.announce);
         let _ = writeln!(&mut summary, "tracker_count: {}", self.trackers.len());
+        let _ = writeln!(&mut summary, "web_seed_count: {}", self.web_seeds.len());
         let _ = writeln!(&mut summary, "info_hash: {}", hex::encode(self.info_hash));
         let _ = writeln!(&mut summary, "piece_length: {} bytes", self.piece_length);
         let _ = writeln!(&mut summary, "pieces: {}", self.piece_hashes.len());
@@ -194,6 +198,21 @@ impl TorrentMeta {
             AppError::InvalidTorrent(format!("piece index {piece_index} is out of range"))
         })
     }
+
+    pub fn piece_offset(&self, piece_index: u32) -> Result<u64> {
+        let piece_index = usize::try_from(piece_index)
+            .map_err(|_| AppError::InvalidTorrent("piece index does not fit usize".into()))?;
+        if piece_index >= self.piece_hashes.len() {
+            return Err(AppError::InvalidTorrent(format!(
+                "piece index {piece_index} is out of range"
+            )));
+        }
+
+        u64::try_from(piece_index)
+            .map_err(|_| AppError::InvalidTorrent("piece index does not fit u64".into()))?
+            .checked_mul(u64::from(self.piece_length))
+            .ok_or_else(|| AppError::InvalidTorrent("piece offset calculation overflowed".into()))
+    }
 }
 
 fn parse_trackers(
@@ -231,6 +250,40 @@ fn parse_trackers(
     Ok(trackers)
 }
 
+fn parse_web_seeds(root: &crate::bencode::BencodeDict<'_>) -> Result<Vec<String>> {
+    let mut web_seeds = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(raw_url_list) = root.get(b"url-list") {
+        match raw_url_list {
+            value if value.as_bytes().is_some() => {
+                let url = decode_utf8(value.as_bytes().expect("checked above"), "url-list")?;
+                push_unique_web_seed(&mut web_seeds, &mut seen, &url);
+            }
+            value if value.as_list().is_some() => {
+                for (index, entry) in value.as_list().expect("checked above").iter().enumerate() {
+                    let url = decode_utf8(
+                        entry.as_bytes().ok_or_else(|| {
+                            AppError::InvalidTorrent(format!(
+                                "url-list[{index}] must be a byte string"
+                            ))
+                        })?,
+                        "url-list",
+                    )?;
+                    push_unique_web_seed(&mut web_seeds, &mut seen, &url);
+                }
+            }
+            _ => {
+                return Err(AppError::InvalidTorrent(
+                    "url-list must be a string or list of strings".into(),
+                ));
+            }
+        }
+    }
+
+    Ok(web_seeds)
+}
+
 fn push_unique_tracker(trackers: &mut Vec<String>, seen: &mut HashSet<String>, tracker: &str) {
     let tracker = tracker.trim();
     if tracker.is_empty() {
@@ -238,6 +291,16 @@ fn push_unique_tracker(trackers: &mut Vec<String>, seen: &mut HashSet<String>, t
     }
     if seen.insert(tracker.to_owned()) {
         trackers.push(tracker.to_owned());
+    }
+}
+
+fn push_unique_web_seed(web_seeds: &mut Vec<String>, seen: &mut HashSet<String>, web_seed: &str) {
+    let web_seed = web_seed.trim();
+    if web_seed.is_empty() {
+        return;
+    }
+    if seen.insert(web_seed.to_owned()) {
+        web_seeds.push(web_seed.to_owned());
     }
 }
 
@@ -366,6 +429,10 @@ mod tests {
         bencode_dict(vec![
             (b"announce".to_vec(), bencode_bytes(b"http://tracker.test")),
             (
+                b"url-list".to_vec(),
+                bencode_list(vec![bencode_bytes(b"http://cdn.test/bundle/")]),
+            ),
+            (
                 b"announce-list".to_vec(),
                 bencode_list(vec![
                     bencode_list(vec![bencode_bytes(b"http://tracker.test")]),
@@ -453,6 +520,7 @@ mod tests {
                 "udp://tracker:80".to_string()
             ]
         );
+        assert_eq!(meta.web_seeds, vec!["http://cdn.test/bundle/".to_string()]);
 
         match meta.file_layout {
             FileLayout::MultiFile { files } => {
@@ -476,5 +544,56 @@ mod tests {
             let err = TorrentMeta::from_bytes(&torrent).unwrap_err().to_string();
             assert!(err.contains("single relative path segment"), "{err}");
         }
+    }
+
+    #[test]
+    fn parses_single_and_list_web_seeds() {
+        let single = bencode_dict(vec![
+            (b"announce".to_vec(), bencode_bytes(b"http://tracker.test")),
+            (
+                b"url-list".to_vec(),
+                bencode_bytes(b"http://cdn.test/file.bin"),
+            ),
+            (
+                b"info".to_vec(),
+                bencode_dict(vec![
+                    (b"length".to_vec(), bencode_int(4)),
+                    (b"name".to_vec(), bencode_bytes(b"file.bin")),
+                    (b"piece length".to_vec(), bencode_int(4)),
+                    (b"pieces".to_vec(), bencode_bytes(&Sha1::digest(b"abcd"))),
+                ]),
+            ),
+        ]);
+        let meta = TorrentMeta::from_bytes(&single).unwrap();
+        assert_eq!(meta.web_seeds, vec!["http://cdn.test/file.bin".to_string()]);
+
+        let list = bencode_dict(vec![
+            (b"announce".to_vec(), bencode_bytes(b"http://tracker.test")),
+            (
+                b"url-list".to_vec(),
+                bencode_list(vec![
+                    bencode_bytes(b"http://cdn.test/a"),
+                    bencode_bytes(b"http://cdn.test/a"),
+                    bencode_bytes(b"http://cdn.test/b"),
+                ]),
+            ),
+            (
+                b"info".to_vec(),
+                bencode_dict(vec![
+                    (b"length".to_vec(), bencode_int(4)),
+                    (b"name".to_vec(), bencode_bytes(b"file.bin")),
+                    (b"piece length".to_vec(), bencode_int(4)),
+                    (b"pieces".to_vec(), bencode_bytes(&Sha1::digest(b"abcd"))),
+                ]),
+            ),
+        ]);
+        let meta = TorrentMeta::from_bytes(&list).unwrap();
+        assert_eq!(
+            meta.web_seeds,
+            vec![
+                "http://cdn.test/a".to_string(),
+                "http://cdn.test/b".to_string()
+            ]
+        );
     }
 }

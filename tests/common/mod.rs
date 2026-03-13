@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +18,7 @@ pub enum PeerBehavior {
     NeverUnchoke,
     WrongBlockMetadata,
     CorruptData,
+    StallAfterInterested,
 }
 
 pub struct FakeTracker {
@@ -30,6 +33,15 @@ pub struct FakeUdpTracker {
 
 pub struct FakePeer {
     pub addr: SocketAddr,
+    handle: Option<JoinHandle<()>>,
+}
+
+pub struct FakeWebSeed {
+    base_url: String,
+    handle: Option<JoinHandle<()>>,
+}
+
+pub struct FakeInboundPeer {
     handle: Option<JoinHandle<()>>,
 }
 
@@ -48,6 +60,7 @@ pub fn build_single_file_torrent_bytes(
     build_torrent_bytes(
         announce_url,
         &[],
+        &[],
         name,
         piece_length,
         vec![(PathBuf::from(name), data.to_vec())],
@@ -61,7 +74,34 @@ pub fn build_multi_file_torrent_bytes(
     piece_length: u32,
     files: Vec<(PathBuf, Vec<u8>)>,
 ) -> Vec<u8> {
-    build_torrent_bytes(announce_url, announce_list, name, piece_length, files)
+    build_torrent_bytes(announce_url, announce_list, &[], name, piece_length, files)
+}
+
+pub fn build_single_file_torrent_with_webseeds(
+    announce_url: &str,
+    web_seeds: &[&str],
+    name: &str,
+    piece_length: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    build_torrent_bytes(
+        announce_url,
+        &[],
+        web_seeds,
+        name,
+        piece_length,
+        vec![(PathBuf::from(name), data.to_vec())],
+    )
+}
+
+pub fn build_multi_file_torrent_with_webseeds(
+    announce_url: &str,
+    web_seeds: &[&str],
+    name: &str,
+    piece_length: u32,
+    files: Vec<(PathBuf, Vec<u8>)>,
+) -> Vec<u8> {
+    build_torrent_bytes(announce_url, &[], web_seeds, name, piece_length, files)
 }
 
 pub fn piece_slices(data: &[u8], piece_length: u32) -> Vec<Vec<u8>> {
@@ -235,7 +275,150 @@ impl FakePeer {
     }
 }
 
+impl FakeWebSeed {
+    pub fn single_file(name: &str, data: Vec<u8>) -> Self {
+        Self::from_files(
+            format!("/{name}"),
+            vec![(PathBuf::from(name), data)],
+            false,
+        )
+    }
+
+    pub fn multi_file(root_name: &str, files: Vec<(PathBuf, Vec<u8>)>) -> Self {
+        Self::from_files("/".to_string(), prefix_files(root_name, files), true)
+    }
+
+    fn from_files(base_path: String, files: Vec<(PathBuf, Vec<u8>)>, directory_base: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = if directory_base {
+            format!("http://{addr}{}/", base_path.trim_end_matches('/'))
+        } else {
+            format!("http://{addr}{base_path}")
+        };
+        let request_prefix = if directory_base {
+            base_path.trim_end_matches('/').to_string()
+        } else {
+            String::new()
+        };
+        let file_map = Arc::new(
+            files.into_iter()
+                .map(|(path, data)| {
+                    (
+                        normalize_request_path_with_prefix(&request_prefix, &path),
+                        data,
+                    )
+                })
+                .collect::<HashMap<_, _>>(),
+        );
+        let handle = thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_secs(30) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_http_request(&mut stream);
+                        let request_text = String::from_utf8_lossy(&request);
+                        let request_path = parse_request_path(&request_text);
+                        let range = parse_range_header(&request_text);
+                        let Some(file_bytes) = file_map.get(&request_path) else {
+                            let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(response.as_bytes());
+                            continue;
+                        };
+                        let body = if let Some((start, end)) = range {
+                            file_bytes[start..=end].to_vec()
+                        } else {
+                            file_bytes.clone()
+                        };
+                        let status = if range.is_some() {
+                            "206 Partial Content"
+                        } else {
+                            "200 OK"
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(&body);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+impl FakeInboundPeer {
+    pub fn spawn(
+        target_addr: SocketAddr,
+        piece_data: Vec<Vec<u8>>,
+        total_pieces: usize,
+        info_hash: [u8; 20],
+    ) -> Self {
+        Self::spawn_with_info_hash(target_addr, piece_data, total_pieces, info_hash, info_hash)
+    }
+
+    pub fn spawn_with_info_hash(
+        target_addr: SocketAddr,
+        piece_data: Vec<Vec<u8>>,
+        total_pieces: usize,
+        actual_info_hash: [u8; 20],
+        expected_info_hash: [u8; 20],
+    ) -> Self {
+        let handle = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(150));
+            if let Ok(mut stream) = TcpStream::connect(target_addr) {
+                let _ = Handshake::new(actual_info_hash, [b'I'; 20]).write_to(&mut stream);
+                if let Ok(handshake) = Handshake::read_from(&mut stream) {
+                    if handshake.info_hash == expected_info_hash {
+                        let available = (0..u32::try_from(total_pieces).unwrap()).collect::<Vec<_>>();
+                        let _ = serve_peer_after_handshake(
+                            &mut stream,
+                            &piece_data,
+                            total_pieces,
+                            &available,
+                            PeerBehavior::Good,
+                        );
+                    }
+                }
+            }
+        });
+
+        Self { handle: Some(handle) }
+    }
+}
+
 impl Drop for FakePeer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for FakeWebSeed {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for FakeInboundPeer {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -258,6 +441,7 @@ impl Drop for TestTempDir {
 fn build_torrent_bytes(
     announce_url: &str,
     announce_list: &[&str],
+    web_seeds: &[&str],
     name: &str,
     piece_length: u32,
     files: Vec<(PathBuf, Vec<u8>)>,
@@ -315,6 +499,13 @@ fn build_torrent_bytes(
             .collect::<Vec<_>>();
         root_entries.push((b"announce-list".to_vec(), bencode_list(tiers)));
     }
+    if !web_seeds.is_empty() {
+        let urls = web_seeds
+            .iter()
+            .map(|url| bencode_bytes(url.as_bytes()))
+            .collect::<Vec<_>>();
+        root_entries.push((b"url-list".to_vec(), bencode_list(urls)));
+    }
 
     bencode_dict(root_entries)
 }
@@ -328,7 +519,16 @@ fn serve_peer(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let handshake = Handshake::read_from(stream)?;
     Handshake::new(handshake.info_hash, [b'P'; 20]).write_to(stream)?;
+    serve_peer_after_handshake(stream, piece_data, total_pieces, available_pieces, behavior)
+}
 
+fn serve_peer_after_handshake(
+    stream: &mut TcpStream,
+    piece_data: &[Vec<u8>],
+    total_pieces: usize,
+    available_pieces: &[u32],
+    behavior: PeerBehavior,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let bitfield = match behavior {
         PeerBehavior::NoPieces => vec![0; total_pieces.div_ceil(8)],
         _ => make_bitfield(total_pieces, available_pieces.iter().copied()),
@@ -341,6 +541,10 @@ fn serve_peer(
     while let Ok(message) = Message::read_from(stream) {
         match message {
             Message::Interested if matches!(behavior, PeerBehavior::NeverUnchoke) => {
+                return Ok(());
+            }
+            Message::Interested if matches!(behavior, PeerBehavior::StallAfterInterested) => {
+                thread::sleep(std::time::Duration::from_secs(6));
                 return Ok(());
             }
             Message::Interested => {}
@@ -473,4 +677,44 @@ fn bencode_dict(mut entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
 
 pub fn localhost_ipv6(port: u16) -> SocketAddr {
     SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port)
+}
+
+fn parse_range_header(request: &str) -> Option<(usize, usize)> {
+    let line = request
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("range:"))?;
+    let value = line.split(':').nth(1)?.trim();
+    let bytes = value.strip_prefix("bytes=")?;
+    let (start, end) = bytes.split_once('-')?;
+    let start = start.parse::<usize>().ok()?;
+    let end = end.parse::<usize>().ok()?;
+    Some((start, end))
+}
+
+fn parse_request_path(request: &str) -> String {
+    request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string()
+}
+
+fn normalize_request_path_with_prefix(prefix: &str, path: &Path) -> String {
+    let joined = path
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    if prefix.is_empty() {
+        format!("/{}", joined)
+    } else {
+        format!("{}/{}", prefix.trim_end_matches('/'), joined)
+    }
+}
+
+fn prefix_files(root_name: &str, files: Vec<(PathBuf, Vec<u8>)>) -> Vec<(PathBuf, Vec<u8>)> {
+    files.into_iter()
+        .map(|(path, data)| (PathBuf::from(root_name).join(path), data))
+        .collect()
 }

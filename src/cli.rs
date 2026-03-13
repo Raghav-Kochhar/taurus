@@ -18,6 +18,9 @@ pub enum Command {
         /// Directory where downloaded data will be written
         #[arg(short, long, default_value = ".")]
         out: PathBuf,
+        /// Print interoperability diagnostics to stderr
+        #[arg(long)]
+        verbose: bool,
     },
 }
 

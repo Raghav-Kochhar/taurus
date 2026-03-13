@@ -65,4 +65,17 @@ pub enum AppError {
     },
     #[error("download failed: {0}")]
     DownloadFailed(String),
+    #[error("web seed {url} is unsupported: {message}")]
+    UnsupportedWebSeed { url: String, message: String },
+    #[error("failed to fetch from web seed {url}: {source}")]
+    WebSeedRequest {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("web seed {url} returned HTTP {status}")]
+    WebSeedHttpStatus {
+        url: String,
+        status: reqwest::StatusCode,
+    },
 }

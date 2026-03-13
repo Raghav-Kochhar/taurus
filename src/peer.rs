@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
 
@@ -9,9 +9,13 @@ use crate::torrent::TorrentMeta;
 use crate::wire::{Handshake, Message};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_INITIAL_MESSAGES: usize = 24;
 const BLOCK_SIZE: u32 = 16 * 1024;
+const PIECE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+const BLOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const UNCHOKE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const AVAILABILITY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, Clone)]
 pub struct PeerAvailability {
@@ -68,47 +72,13 @@ pub struct PeerSession {
 
 impl PeerSession {
     pub fn connect(addr: SocketAddr, meta: &TorrentMeta, peer_id: [u8; 20]) -> Result<Self> {
-        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
             .map_err(|source| AppError::PeerConnect { addr, source })?;
-        stream
-            .set_read_timeout(Some(IO_TIMEOUT))
-            .map_err(|source| AppError::PeerConnect { addr, source })?;
-        stream
-            .set_write_timeout(Some(IO_TIMEOUT))
-            .map_err(|source| AppError::PeerConnect { addr, source })?;
+        Self::from_connected_stream(stream, meta, peer_id, true)
+    }
 
-        Handshake::new(meta.info_hash, peer_id)
-            .write_to(&mut stream)
-            .map_err(|err| AppError::PeerProtocol {
-                addr,
-                message: err.to_string(),
-            })?;
-
-        let handshake =
-            Handshake::read_from(&mut stream).map_err(|err| AppError::PeerProtocol {
-                addr,
-                message: err.to_string(),
-            })?;
-        if handshake.info_hash != meta.info_hash {
-            return Err(AppError::PeerProtocol {
-                addr,
-                message: "peer returned a different info_hash".into(),
-            });
-        }
-
-        let mut session = Self {
-            addr,
-            stream,
-            remote_peer_id: handshake.peer_id,
-            supports_extensions: handshake.reserved[5] & 0x10 != 0,
-            choked: true,
-            interested: false,
-            sent_interested: false,
-            availability: PeerAvailability::default(),
-            observed_messages: 0,
-        };
-        session.bootstrap()?;
-        Ok(session)
+    pub fn accept(stream: TcpStream, meta: &TorrentMeta, peer_id: [u8; 20]) -> Result<Self> {
+        Self::from_connected_stream(stream, meta, peer_id, false)
     }
 
     pub fn has_piece(&self, piece_index: u32) -> bool {
@@ -158,8 +128,18 @@ impl PeerSession {
         let mut piece_data = Vec::with_capacity(piece_size as usize);
         let mut block_count = 0usize;
         let mut begin = 0u32;
+        let started_at = Instant::now();
+        let mut last_progress = Instant::now();
 
         while begin < piece_size {
+            if started_at.elapsed() > PIECE_DOWNLOAD_TIMEOUT
+                || last_progress.elapsed() > BLOCK_WAIT_TIMEOUT
+            {
+                return Err(PeerDownloadError::Retryable {
+                    piece_index,
+                    detail: format!("piece {piece_index} stalled while waiting for block progress"),
+                });
+            }
             let request_length = (piece_size - begin).min(BLOCK_SIZE);
             Message::Request {
                 index: piece_index,
@@ -187,6 +167,7 @@ impl PeerSession {
             piece_data.extend_from_slice(&block);
             block_count += 1;
             begin += request_length;
+            last_progress = Instant::now();
         }
 
         let actual_hash: [u8; 20] = Sha1::digest(&piece_data).into();
@@ -207,6 +188,69 @@ impl PeerSession {
             data: piece_data,
             block_count,
         })
+    }
+
+    fn from_connected_stream(
+        mut stream: TcpStream,
+        meta: &TorrentMeta,
+        peer_id: [u8; 20],
+        outbound: bool,
+    ) -> Result<Self> {
+        let addr = stream.peer_addr().map_err(|source| AppError::PeerProtocol {
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            message: source.to_string(),
+        })?;
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(|source| AppError::PeerConnect { addr, source })?;
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .map_err(|source| AppError::PeerConnect { addr, source })?;
+
+        let handshake = if outbound {
+            Handshake::new(meta.info_hash, peer_id)
+                .write_to(&mut stream)
+                .map_err(|err| AppError::PeerProtocol {
+                    addr,
+                    message: err.to_string(),
+                })?;
+            Handshake::read_from(&mut stream).map_err(|err| AppError::PeerProtocol {
+                addr,
+                message: err.to_string(),
+            })?
+        } else {
+            let handshake = Handshake::read_from(&mut stream).map_err(|err| AppError::PeerProtocol {
+                addr,
+                message: err.to_string(),
+            })?;
+            Handshake::new(meta.info_hash, peer_id)
+                .write_to(&mut stream)
+                .map_err(|err| AppError::PeerProtocol {
+                    addr,
+                    message: err.to_string(),
+                })?;
+            handshake
+        };
+        if handshake.info_hash != meta.info_hash {
+            return Err(AppError::PeerProtocol {
+                addr,
+                message: "peer returned a different info_hash".into(),
+            });
+        }
+
+        let mut session = Self {
+            addr,
+            stream,
+            remote_peer_id: handshake.peer_id,
+            supports_extensions: handshake.reserved[5] & 0x10 != 0,
+            choked: true,
+            interested: false,
+            sent_interested: false,
+            availability: PeerAvailability::default(),
+            observed_messages: 0,
+        };
+        session.bootstrap()?;
+        Ok(session)
     }
 
     fn bootstrap(&mut self) -> Result<()> {
@@ -235,7 +279,8 @@ impl PeerSession {
     }
 
     fn refresh_until_piece_or_timeout(&mut self, piece_index: u32) -> Result<()> {
-        for _ in 0..MAX_INITIAL_MESSAGES {
+        let deadline = Instant::now() + AVAILABILITY_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
             if self.has_piece(piece_index) {
                 return Ok(());
             }
@@ -244,7 +289,7 @@ impl PeerSession {
                 Err(AppError::InvalidBencode(message))
                     if is_timeout_message(&message) || is_would_block_message(&message) =>
                 {
-                    return Ok(());
+                    continue;
                 }
                 Err(err) => {
                     return Err(AppError::PeerProtocol {
@@ -275,7 +320,8 @@ impl PeerSession {
         if !self.choked {
             return Ok(());
         }
-        for _ in 0..MAX_INITIAL_MESSAGES {
+        let deadline = Instant::now() + UNCHOKE_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
             match Message::read_from(&mut self.stream) {
                 Ok(message) => {
                     self.handle_message(message);
@@ -286,7 +332,7 @@ impl PeerSession {
                 Err(AppError::InvalidBencode(message))
                     if is_timeout_message(&message) || is_would_block_message(&message) =>
                 {
-                    break;
+                    continue;
                 }
                 Err(err) => {
                     return Err(AppError::PeerProtocol {
@@ -298,7 +344,13 @@ impl PeerSession {
         }
         Err(AppError::PeerProtocol {
             addr: self.addr,
-            message: format!("peer did not unchoke before timeout for piece {piece_index}"),
+            message: format!(
+                "peer did not unchoke before timeout for piece {piece_index} (peer_id={} messages_seen={} peer_has_any_pieces={} sent_interested={})",
+                String::from_utf8_lossy(&self.remote_peer_id),
+                self.observed_messages,
+                self.availability.has_any_pieces(),
+                self.sent_interested
+            ),
         })
     }
 
@@ -308,7 +360,14 @@ impl PeerSession {
         begin: u32,
         request_length: u32,
     ) -> Result<Vec<u8>> {
-        for _ in 0..MAX_INITIAL_MESSAGES {
+        let deadline = Instant::now() + BLOCK_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            if Instant::now() >= deadline {
+                return Err(AppError::PeerProtocol {
+                    addr: self.addr,
+                    message: "timed out waiting for requested block".into(),
+                });
+            }
             match Message::read_from(&mut self.stream) {
                 Ok(message) => match message {
                     Message::Piece {
@@ -342,10 +401,7 @@ impl PeerSession {
                 Err(AppError::InvalidBencode(message))
                     if is_timeout_message(&message) || is_would_block_message(&message) =>
                 {
-                    return Err(AppError::PeerProtocol {
-                        addr: self.addr,
-                        message: "timed out waiting for requested block".into(),
-                    });
+                    continue;
                 }
                 Err(err) => {
                     return Err(AppError::PeerProtocol {

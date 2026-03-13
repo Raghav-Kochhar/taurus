@@ -490,13 +490,20 @@ Useful events to log:
 
 - torrent metadata loaded
 - tracker announce started and completed
+- per-tracker success and failure with latency and peer count
 - peer connected and disconnected
+- peer handshake failures
+- piece assignment decisions
 - piece requested
 - piece verified
 - piece rejected due to hash mismatch
+- retries, worker retirement, and tracker refresh events
+- no-progress markers for stalled downloads
 - download completed
 
 The CLI can remain concise while logs remain detailed enough for debugging.
+
+The current implementation exposes this through a `--verbose` flag that writes interoperability diagnostics to `stderr`.
 
 ## Testing strategy
 
@@ -520,6 +527,13 @@ Manual testing:
 
 - download a known small public-domain or otherwise safe test torrent
 - verify the final file hash matches the expected content
+
+Interoperability validation:
+
+- keep `cargo test` as the deterministic baseline
+- maintain a small public-swarm smoke-test matrix
+- compare against a mature client such as Transmission when behavior diverges
+- record findings in a backlog instead of relying on ad hoc notes
 
 The most protocol-sensitive logic should be tested first: wire parsing, hashing, and piece state transitions.
 
@@ -625,8 +639,18 @@ Current status:
 - `.torrent` metadata parsing implemented
 - HTTP and UDP tracker announce implemented, including `announce-list` fallback and `peers6`
 - single-file and multi-file disk output implemented
+- single-file and multi-file web-seed fallback implemented from `url-list`
 - central worker-based engine implemented with availability-aware scheduling
+- inbound peer listener support implemented for the active torrent
 - repo-contained validation suite implemented
+- `--verbose` diagnostics implemented for interoperability work
+- local interoperability lab documented as a required validation layer for interop changes
+
+Confirmed live validation:
+
+- Debian current netinst ISO: successful single-file HTTP download path
+- Ubuntu current desktop ISO: successful HTTPS and IPv6 peer handling path
+- WebTorrent `Big Buck Bunny`: successful UDP tracker and multi-file output path
 
 Remaining major gaps relative to a mature client:
 
