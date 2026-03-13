@@ -181,41 +181,41 @@ impl FakeUdpTracker {
         let announce_url = format!("udp://{addr}/announce");
         let handle = thread::spawn(move || {
             let mut buffer = [0_u8; 2048];
-            if let Ok((len, remote)) = socket.recv_from(&mut buffer) {
-                if len >= 16 {
-                    let transaction_id =
-                        i32::from_be_bytes(buffer[12..16].try_into().expect("length checked"));
-                    let mut response = Vec::with_capacity(16);
-                    response.extend_from_slice(&0_i32.to_be_bytes());
-                    response.extend_from_slice(&transaction_id.to_be_bytes());
-                    response.extend_from_slice(&0x0102030405060708_i64.to_be_bytes());
-                    let _ = socket.send_to(&response, remote);
-                }
+            if let Ok((len, remote)) = socket.recv_from(&mut buffer)
+                && len >= 16
+            {
+                let transaction_id =
+                    i32::from_be_bytes(buffer[12..16].try_into().expect("length checked"));
+                let mut response = Vec::with_capacity(16);
+                response.extend_from_slice(&0_i32.to_be_bytes());
+                response.extend_from_slice(&transaction_id.to_be_bytes());
+                response.extend_from_slice(&0x0102030405060708_i64.to_be_bytes());
+                let _ = socket.send_to(&response, remote);
             }
 
-            if let Ok((len, remote)) = socket.recv_from(&mut buffer) {
-                if len >= 98 {
-                    let transaction_id =
-                        i32::from_be_bytes(buffer[12..16].try_into().expect("length checked"));
-                    let mut response = Vec::new();
-                    response.extend_from_slice(&1_i32.to_be_bytes());
-                    response.extend_from_slice(&transaction_id.to_be_bytes());
-                    response.extend_from_slice(&60_u32.to_be_bytes());
-                    response.extend_from_slice(&0_u32.to_be_bytes());
-                    response.extend_from_slice(&(peers.len() as u32).to_be_bytes());
-                    for peer in peers {
-                        match peer {
-                            SocketAddr::V4(v4) => {
-                                response.extend_from_slice(&v4.ip().octets());
-                                response.extend_from_slice(&v4.port().to_be_bytes());
-                            }
-                            SocketAddr::V6(_) => {
-                                panic!("UDP tracker test only supports IPv4 peers")
-                            }
+            if let Ok((len, remote)) = socket.recv_from(&mut buffer)
+                && len >= 98
+            {
+                let transaction_id =
+                    i32::from_be_bytes(buffer[12..16].try_into().expect("length checked"));
+                let mut response = Vec::new();
+                response.extend_from_slice(&1_i32.to_be_bytes());
+                response.extend_from_slice(&transaction_id.to_be_bytes());
+                response.extend_from_slice(&60_u32.to_be_bytes());
+                response.extend_from_slice(&0_u32.to_be_bytes());
+                response.extend_from_slice(&(peers.len() as u32).to_be_bytes());
+                for peer in peers {
+                    match peer {
+                        SocketAddr::V4(v4) => {
+                            response.extend_from_slice(&v4.ip().octets());
+                            response.extend_from_slice(&v4.port().to_be_bytes());
+                        }
+                        SocketAddr::V6(_) => {
+                            panic!("UDP tracker test only supports IPv4 peers")
                         }
                     }
-                    let _ = socket.send_to(&response, remote);
                 }
+                let _ = socket.send_to(&response, remote);
             }
         });
 
@@ -277,11 +277,7 @@ impl FakePeer {
 
 impl FakeWebSeed {
     pub fn single_file(name: &str, data: Vec<u8>) -> Self {
-        Self::from_files(
-            format!("/{name}"),
-            vec![(PathBuf::from(name), data)],
-            false,
-        )
+        Self::from_files(format!("/{name}"), vec![(PathBuf::from(name), data)], false)
     }
 
     pub fn multi_file(root_name: &str, files: Vec<(PathBuf, Vec<u8>)>) -> Self {
@@ -303,7 +299,8 @@ impl FakeWebSeed {
             String::new()
         };
         let file_map = Arc::new(
-            files.into_iter()
+            files
+                .into_iter()
                 .map(|(path, data)| {
                     (
                         normalize_request_path_with_prefix(&request_prefix, &path),
@@ -383,22 +380,24 @@ impl FakeInboundPeer {
             thread::sleep(std::time::Duration::from_millis(150));
             if let Ok(mut stream) = TcpStream::connect(target_addr) {
                 let _ = Handshake::new(actual_info_hash, [b'I'; 20]).write_to(&mut stream);
-                if let Ok(handshake) = Handshake::read_from(&mut stream) {
-                    if handshake.info_hash == expected_info_hash {
-                        let available = (0..u32::try_from(total_pieces).unwrap()).collect::<Vec<_>>();
-                        let _ = serve_peer_after_handshake(
-                            &mut stream,
-                            &piece_data,
-                            total_pieces,
-                            &available,
-                            PeerBehavior::Good,
-                        );
-                    }
+                if let Ok(handshake) = Handshake::read_from(&mut stream)
+                    && handshake.info_hash == expected_info_hash
+                {
+                    let available = (0..u32::try_from(total_pieces).unwrap()).collect::<Vec<_>>();
+                    let _ = serve_peer_after_handshake(
+                        &mut stream,
+                        &piece_data,
+                        total_pieces,
+                        &available,
+                        PeerBehavior::Good,
+                    );
                 }
             }
         });
 
-        Self { handle: Some(handle) }
+        Self {
+            handle: Some(handle),
+        }
     }
 }
 
@@ -455,7 +454,7 @@ fn build_torrent_bytes(
         .flat_map(|chunk| Sha1::digest(chunk).to_vec())
         .collect::<Vec<_>>();
 
-    let info = if files.len() == 1 && files[0].0 == PathBuf::from(name) {
+    let info = if files.len() == 1 && files[0].0 == std::path::Path::new(name) {
         bencode_dict(vec![
             (b"length".to_vec(), bencode_int(data.len() as i64)),
             (b"name".to_vec(), bencode_bytes(name.as_bytes())),
@@ -714,7 +713,8 @@ fn normalize_request_path_with_prefix(prefix: &str, path: &Path) -> String {
 }
 
 fn prefix_files(root_name: &str, files: Vec<(PathBuf, Vec<u8>)>) -> Vec<(PathBuf, Vec<u8>)> {
-    files.into_iter()
+    files
+        .into_iter()
         .map(|(path, data)| (PathBuf::from(root_name).join(path), data))
         .collect()
 }

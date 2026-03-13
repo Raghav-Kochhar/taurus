@@ -1,8 +1,12 @@
 mod common;
 
 use std::fs;
+use std::io::ErrorKind;
 use std::net::TcpListener;
+use std::net::TcpStream;
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 use common::{
     FakeInboundPeer, FakePeer, FakeTracker, FakeUdpTracker, FakeWebSeed, PeerBehavior,
@@ -10,12 +14,15 @@ use common::{
     build_single_file_torrent_bytes, build_single_file_torrent_with_webseeds, localhost_ipv6,
     piece_slices, temp_dir,
 };
+use torrent_cli::diagnostics::Diagnostics;
 use torrent_cli::disk::DiskWriter;
 use torrent_cli::engine::DownloadEngine;
 use torrent_cli::peer::PeerSession;
 use torrent_cli::pieces::PieceTracker;
+use torrent_cli::seeding::SeedServer;
 use torrent_cli::torrent::TorrentMeta;
 use torrent_cli::tracker::{TrackerAnnounce, TrackerClient, TrackerResponse};
+use torrent_cli::wire::{Handshake, Message};
 
 #[test]
 fn tracker_announce_succeeds_against_fake_tracker() {
@@ -219,6 +226,64 @@ fn multi_piece_download_writes_full_file() {
 }
 
 #[test]
+fn peer_session_pipelines_multi_block_piece_downloads() {
+    let data = vec![b'x'; 40 * 1024];
+    let pieces = vec![data.clone()];
+    let peer = FakePeer::spawn(pieces, 1, PeerBehavior::Good);
+    let torrent_bytes = build_single_file_torrent_bytes(
+        "http://tracker.test/announce",
+        "large.bin",
+        64 * 1024,
+        &data,
+    );
+    let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
+    let announce = TrackerAnnounce::for_torrent(&meta);
+
+    let mut session = PeerSession::connect(peer.addr, &meta, announce.peer_id).unwrap();
+    let verified = session.download_piece(&meta, 0).unwrap();
+
+    assert_eq!(verified.data, data);
+    assert!(
+        verified.block_count >= 3,
+        "expected pipelined multi-block piece download"
+    );
+}
+
+#[test]
+fn single_file_resume_reuses_verified_piece() {
+    let data = b"abcdefgh".to_vec();
+    let pieces = piece_slices(&data, 4);
+    let torrent_bytes =
+        build_single_file_torrent_bytes("http://tracker.test/announce", "resume.bin", 4, &data);
+    let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
+    let announce = TrackerAnnounce::for_torrent(&meta);
+    let temp = temp_dir();
+    let output = DiskWriter::prepare_output(&meta, temp.path()).unwrap();
+    DiskWriter::write_verified_piece(&output, &meta, 0, &pieces[0]).unwrap();
+
+    let peer = FakePeer::spawn_with_available(pieces.clone(), 2, vec![1], PeerBehavior::Good);
+    let response = TrackerResponse {
+        interval: Some(60),
+        peers: vec![peer.addr],
+        successful_trackers: vec!["http://tracker.test/announce".to_string()],
+        failures: vec![],
+    };
+
+    let mut engine = DownloadEngine::new_with_diagnostics(
+        meta.clone(),
+        &response,
+        announce,
+        temp.path(),
+        Diagnostics::enabled(),
+    )
+    .unwrap();
+    engine.download_with_progress(|_| {}).unwrap();
+
+    assert_eq!(fs::read(temp.path().join("resume.bin")).unwrap(), data);
+    assert_eq!(engine.summary().completed_pieces, 2);
+}
+
+#[test]
 fn multi_file_download_writes_full_tree() {
     let files = vec![
         (PathBuf::from("dir").join("a.bin"), b"abc".to_vec()),
@@ -241,7 +306,14 @@ fn multi_file_download_writes_full_tree() {
     let response = TrackerClient::new().announce_all(&meta, &announce).unwrap();
     let temp = temp_dir();
 
-    let mut engine = DownloadEngine::new(meta, &response, announce, temp.path()).unwrap();
+    let mut engine = DownloadEngine::new_with_diagnostics(
+        meta,
+        &response,
+        announce,
+        temp.path(),
+        Diagnostics::enabled(),
+    )
+    .unwrap();
     engine.download_with_progress(|_| {}).unwrap();
 
     assert_eq!(
@@ -250,6 +322,51 @@ fn multi_file_download_writes_full_tree() {
     );
     assert_eq!(
         fs::read(temp.path().join("bundle/dir/nested/b.bin")).unwrap(),
+        b"defgh"
+    );
+}
+
+#[test]
+fn multi_file_resume_reuses_verified_piece() {
+    let files = vec![
+        (PathBuf::from("disc").join("a.bin"), b"abc".to_vec()),
+        (PathBuf::from("disc").join("b.bin"), b"defgh".to_vec()),
+    ];
+    let data = files
+        .iter()
+        .flat_map(|(_, bytes)| bytes.clone())
+        .collect::<Vec<_>>();
+    let pieces = piece_slices(&data, 4);
+    let torrent_bytes = build_multi_file_torrent_bytes(
+        "http://tracker.test/announce",
+        &[],
+        "bundle",
+        4,
+        files.clone(),
+    );
+    let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
+    let announce = TrackerAnnounce::for_torrent(&meta);
+    let temp = temp_dir();
+    let output = DiskWriter::prepare_output(&meta, temp.path()).unwrap();
+    DiskWriter::write_verified_piece(&output, &meta, 0, &pieces[0]).unwrap();
+
+    let peer = FakePeer::spawn_with_available(pieces.clone(), 2, vec![1], PeerBehavior::Good);
+    let response = TrackerResponse {
+        interval: Some(60),
+        peers: vec![peer.addr],
+        successful_trackers: vec!["http://tracker.test/announce".to_string()],
+        failures: vec![],
+    };
+
+    let mut engine = DownloadEngine::new(meta, &response, announce, temp.path()).unwrap();
+    engine.download_with_progress(|_| {}).unwrap();
+
+    assert_eq!(
+        fs::read(temp.path().join("bundle/disc/a.bin")).unwrap(),
+        b"abc"
+    );
+    assert_eq!(
+        fs::read(temp.path().join("bundle/disc/b.bin")).unwrap(),
         b"defgh"
     );
 }
@@ -329,7 +446,10 @@ fn stalled_peer_falls_back_to_web_seed() {
     let mut engine = DownloadEngine::new(meta, &response, announce, temp.path()).unwrap();
     engine.download_with_progress(|_| {}).unwrap();
 
-    assert_eq!(fs::read(temp.path().join("stalled-webseed.bin")).unwrap(), data);
+    assert_eq!(
+        fs::read(temp.path().join("stalled-webseed.bin")).unwrap(),
+        data
+    );
 }
 
 #[test]
@@ -551,9 +671,94 @@ fn piece_tracker_retry_limit_is_enforced() {
     assert!(!tracker.can_retry(0).unwrap());
 }
 
+#[test]
+fn seed_server_serves_completed_piece() {
+    let data = b"seed-data".to_vec();
+    let torrent_bytes =
+        build_single_file_torrent_bytes("http://tracker.test/announce", "seed.bin", 16, &data);
+    let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
+    let announce = TrackerAnnounce::for_torrent(&meta);
+    let temp = temp_dir();
+    let output = DiskWriter::prepare_output(&meta, temp.path()).unwrap();
+    DiskWriter::write_verified_piece(&output, &meta, 0, &data).unwrap();
+    let seed_port = ephemeral_port();
+    let seed_meta = meta.clone();
+    let seed_out = temp.path().to_path_buf();
+    let peer_id = announce.peer_id;
+
+    let handle = thread::spawn(move || {
+        SeedServer::serve_for_duration(
+            seed_meta,
+            &seed_out,
+            peer_id,
+            seed_port,
+            Duration::from_secs(2),
+            Diagnostics::enabled(),
+        )
+        .unwrap();
+    });
+
+    let stream = connect_with_retry(seed_port);
+    let mut stream = stream.unwrap();
+    Handshake::new(meta.info_hash, [b'L'; 20])
+        .write_to(&mut stream)
+        .unwrap();
+    let response = Handshake::read_from(&mut stream).unwrap();
+    assert_eq!(response.info_hash, meta.info_hash);
+
+    match Message::read_from(&mut stream).unwrap() {
+        Message::Bitfield(bitfield) => assert_eq!(bitfield, vec![0b1000_0000]),
+        other => panic!("expected bitfield, got {other:?}"),
+    }
+
+    Message::Interested.write_to(&mut stream).unwrap();
+    assert!(matches!(
+        Message::read_from(&mut stream).unwrap(),
+        Message::Unchoke
+    ));
+    Message::Request {
+        index: 0,
+        begin: 0,
+        length: data.len() as u32,
+    }
+    .write_to(&mut stream)
+    .unwrap();
+    match Message::read_from(&mut stream).unwrap() {
+        Message::Piece {
+            index,
+            begin,
+            block,
+        } => {
+            assert_eq!(index, 0);
+            assert_eq!(begin, 0);
+            assert_eq!(block, data);
+        }
+        other => panic!("expected piece, got {other:?}"),
+    }
+
+    drop(stream);
+    handle.join().unwrap();
+}
+
 fn ephemeral_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     port
+}
+
+fn connect_with_retry(port: u16) -> std::io::Result<TcpStream> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if err.kind() == ErrorKind::ConnectionRefused
+                    && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }

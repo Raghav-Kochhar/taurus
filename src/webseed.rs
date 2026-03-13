@@ -86,10 +86,12 @@ impl WebSeedClient {
                 });
             }
 
-            let chunk = response.bytes().map_err(|source| AppError::WebSeedRequest {
-                url: request.url.to_string(),
-                source,
-            })?;
+            let chunk = response
+                .bytes()
+                .map_err(|source| AppError::WebSeedRequest {
+                    url: request.url.to_string(),
+                    source,
+                })?;
             if chunk.len() != request.expected_len {
                 return Err(AppError::DownloadFailed(format!(
                     "web seed {} returned {} bytes for piece {} range but expected {}",
@@ -139,7 +141,6 @@ impl WebSeedClient {
             block_count: 1,
         })
     }
-
 }
 
 struct PieceRequest {
@@ -150,7 +151,11 @@ struct PieceRequest {
     expected_len: usize,
 }
 
-fn build_piece_requests(meta: &TorrentMeta, base_url: &Url, piece_index: u32) -> Result<Vec<PieceRequest>> {
+fn build_piece_requests(
+    meta: &TorrentMeta,
+    base_url: &Url,
+    piece_index: u32,
+) -> Result<Vec<PieceRequest>> {
     let piece_offset = meta.piece_offset(piece_index)?;
     let piece_size = u64::from(meta.piece_size(piece_index)?);
     let piece_end = piece_offset
@@ -224,10 +229,12 @@ fn resolve_multifile_url(base_url: &Url, torrent_name: &str, file: &TorrentFile)
 
 fn append_segments(base_url: &Url, segments: &[&str]) -> Result<Url> {
     let mut url = base_url.clone();
-    let mut path_segments = url.path_segments_mut().map_err(|_| AppError::UnsupportedWebSeed {
-        url: base_url.to_string(),
-        message: "web seed URL cannot be used as a base path".into(),
-    })?;
+    let mut path_segments = url
+        .path_segments_mut()
+        .map_err(|_| AppError::UnsupportedWebSeed {
+            url: base_url.to_string(),
+            message: "web seed URL cannot be used as a base path".into(),
+        })?;
     for segment in segments {
         path_segments.push(segment);
     }

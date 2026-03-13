@@ -15,6 +15,8 @@ pub enum AppError {
     },
     #[error("invalid torrent metadata: {0}")]
     InvalidTorrent(String),
+    #[error("invalid magnet link: {0}")]
+    InvalidMagnet(String),
     #[error("invalid bencode: {0}")]
     InvalidBencode(String),
     #[error("tracker URL is not supported: {0}")]
@@ -65,6 +67,8 @@ pub enum AppError {
     },
     #[error("download failed: {0}")]
     DownloadFailed(String),
+    #[error("metadata fetch failed: {0}")]
+    MetadataFetchFailed(String),
     #[error("web seed {url} is unsupported: {message}")]
     UnsupportedWebSeed { url: String, message: String },
     #[error("failed to fetch from web seed {url}: {source}")]

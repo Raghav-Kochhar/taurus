@@ -54,6 +54,12 @@ pub struct TrackerClient {
     http: Client,
 }
 
+impl Default for TrackerClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TrackerAnnounce {
     pub fn for_torrent(meta: &TorrentMeta) -> Self {
         Self {
@@ -63,6 +69,20 @@ impl TrackerAnnounce {
             uploaded: 0,
             downloaded: 0,
             left: meta.total_length,
+            compact: true,
+            event: Some("started"),
+            numwant: NUM_WANT,
+        }
+    }
+
+    pub fn for_info_hash(info_hash: [u8; 20]) -> Self {
+        Self {
+            info_hash,
+            peer_id: build_peer_id(),
+            port: DEFAULT_PORT,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
             compact: true,
             event: Some("started"),
             numwant: NUM_WANT,
@@ -119,7 +139,7 @@ impl TrackerClient {
         request: &TrackerAnnounce,
         diagnostics: Diagnostics,
     ) -> Result<TrackerResponse> {
-        self.announce_with_policy(meta, request, diagnostics, true)
+        self.announce_trackers_with_policy(&meta.trackers, request, diagnostics, true)
     }
 
     pub fn announce_all_with_diagnostics(
@@ -128,18 +148,35 @@ impl TrackerClient {
         request: &TrackerAnnounce,
         diagnostics: Diagnostics,
     ) -> Result<TrackerResponse> {
-        self.announce_with_policy(meta, request, diagnostics, false)
+        self.announce_trackers_with_policy(&meta.trackers, request, diagnostics, false)
     }
 
-    fn announce_with_policy(
+    pub fn announce_startup_trackers_with_diagnostics(
         &self,
-        meta: &TorrentMeta,
+        trackers: &[String],
+        request: &TrackerAnnounce,
+        diagnostics: Diagnostics,
+    ) -> Result<TrackerResponse> {
+        self.announce_trackers_with_policy(trackers, request, diagnostics, true)
+    }
+
+    pub fn announce_all_trackers_with_diagnostics(
+        &self,
+        trackers: &[String],
+        request: &TrackerAnnounce,
+        diagnostics: Diagnostics,
+    ) -> Result<TrackerResponse> {
+        self.announce_trackers_with_policy(trackers, request, diagnostics, false)
+    }
+
+    fn announce_trackers_with_policy(
+        &self,
+        trackers: &[String],
         request: &TrackerAnnounce,
         diagnostics: Diagnostics,
         startup_mode: bool,
     ) -> Result<TrackerResponse> {
-        let endpoints = meta
-            .trackers
+        let endpoints = trackers
             .iter()
             .map(|tracker| parse_tracker_endpoint(tracker))
             .collect::<Vec<_>>();
@@ -553,7 +590,7 @@ fn parse_tracker_response_with_diagnostics(
 }
 
 fn parse_compact_peers_v4(raw: &[u8]) -> Result<Vec<SocketAddr>> {
-    if raw.len() % 6 != 0 {
+    if !raw.len().is_multiple_of(6) {
         return Err(AppError::InvalidBencode(
             "compact peer list length must be a multiple of 6".into(),
         ));
@@ -570,7 +607,7 @@ fn parse_compact_peers_v4(raw: &[u8]) -> Result<Vec<SocketAddr>> {
 }
 
 fn parse_compact_peers_v6(raw: &[u8]) -> Result<Vec<SocketAddr>> {
-    if raw.len() % 18 != 0 {
+    if !raw.len().is_multiple_of(18) {
         return Err(AppError::InvalidBencode(
             "compact peers6 list length must be a multiple of 18".into(),
         ));

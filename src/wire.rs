@@ -38,12 +38,18 @@ pub enum Message {
         length: u32,
     },
     Port(u16),
+    Extended {
+        ext_id: u8,
+        payload: Vec<u8>,
+    },
 }
 
 impl Handshake {
     pub fn new(info_hash: [u8; 20], peer_id: [u8; 20]) -> Self {
+        let mut reserved = [0; 8];
+        reserved[5] |= 0x10;
         Self {
-            reserved: [0; 8],
+            reserved,
             info_hash,
             peer_id,
         }
@@ -131,6 +137,12 @@ impl Message {
                 write_frame(writer, Some(8), &payload)
             }
             Self::Port(port) => write_frame(writer, Some(9), &port.to_be_bytes()),
+            Self::Extended { ext_id, payload } => {
+                let mut framed = Vec::with_capacity(1 + payload.len());
+                framed.push(*ext_id);
+                framed.extend_from_slice(payload);
+                write_frame(writer, Some(20), &framed)
+            }
         }
     }
 
@@ -180,6 +192,13 @@ impl Message {
                 })
             }
             9 => Ok(Self::Port(read_u16(body, "port")?)),
+            20 => {
+                ensure_min_len(body, 1, "extended")?;
+                Ok(Self::Extended {
+                    ext_id: body[0],
+                    payload: body[1..].to_vec(),
+                })
+            }
             _ => Err(AppError::InvalidBencode(format!(
                 "unknown or malformed peer message id {id}"
             ))),
@@ -278,6 +297,10 @@ mod tests {
                 length: 11,
             },
             Message::Port(6881),
+            Message::Extended {
+                ext_id: 3,
+                payload: b"d1:ai1ee".to_vec(),
+            },
         ];
 
         for message in messages {
@@ -291,6 +314,19 @@ mod tests {
                 (Message::Bitfield(expected), Message::Bitfield(actual)) => {
                     assert_eq!(expected, actual)
                 }
+                (
+                    Message::Extended {
+                        ext_id: expected_ext_id,
+                        payload: expected_payload,
+                    },
+                    Message::Extended {
+                        ext_id: actual_ext_id,
+                        payload: actual_payload,
+                    },
+                ) => assert_eq!(
+                    (expected_ext_id, expected_payload),
+                    (actual_ext_id, actual_payload)
+                ),
                 (
                     Message::Request {
                         index: ei,

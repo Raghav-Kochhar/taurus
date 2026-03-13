@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, Result};
@@ -157,6 +157,65 @@ impl DiskWriter {
             piece_index,
             offset,
         })
+    }
+
+    pub fn read_piece(
+        output: &OutputLayout,
+        meta: &TorrentMeta,
+        piece_index: u32,
+    ) -> Result<Vec<u8>> {
+        let piece_size = meta.piece_size(piece_index)?;
+        let offset = meta.piece_offset(piece_index)?;
+        let end_offset = offset
+            .checked_add(u64::from(piece_size))
+            .ok_or_else(|| AppError::InvalidTorrent("piece end offset overflowed".into()))?;
+        let mut data = vec![0_u8; piece_size as usize];
+        let mut consumed = 0usize;
+
+        for span in &output.spans {
+            if span.end_offset <= offset || span.start_offset >= end_offset {
+                continue;
+            }
+
+            let read_start = offset.max(span.start_offset);
+            let read_end = end_offset.min(span.end_offset);
+            let read_len = usize::try_from(read_end - read_start)
+                .map_err(|_| AppError::InvalidTorrent("read length does not fit usize".into()))?;
+            let file_offset = read_start - span.start_offset;
+            let data_offset = usize::try_from(read_start - offset)
+                .map_err(|_| AppError::InvalidTorrent("data offset does not fit usize".into()))?;
+
+            let mut file = OpenOptions::new()
+                .read(true)
+                .open(&span.path)
+                .map_err(|source| AppError::WriteOutputFile {
+                    path: span.path.clone(),
+                    source,
+                })?;
+            file.seek(SeekFrom::Start(file_offset)).map_err(|source| {
+                AppError::WriteOutputFile {
+                    path: span.path.clone(),
+                    source,
+                }
+            })?;
+            file.read_exact(&mut data[data_offset..data_offset + read_len])
+                .map_err(|source| AppError::WriteOutputFile {
+                    path: span.path.clone(),
+                    source,
+                })?;
+            consumed += read_len;
+        }
+
+        if consumed != data.len() {
+            return Err(AppError::DownloadFailed(format!(
+                "piece {} read covered {} of {} bytes",
+                piece_index,
+                consumed,
+                data.len()
+            )));
+        }
+
+        Ok(data)
     }
 }
 

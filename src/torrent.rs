@@ -118,6 +118,15 @@ impl TorrentMeta {
         })
     }
 
+    pub fn from_info_bytes(
+        info_bytes: &[u8],
+        trackers: &[String],
+        web_seeds: &[String],
+    ) -> Result<Self> {
+        let root = build_torrent_root_bytes(info_bytes, trackers, web_seeds);
+        Self::from_bytes(&root)
+    }
+
     pub fn render_summary(&self, torrent_path: &Path, out_dir: &Path) -> String {
         let mut summary = String::new();
         let file_mode = match &self.file_layout {
@@ -151,10 +160,10 @@ impl TorrentMeta {
             "output_root: {}",
             out_dir.join(&self.name).display()
         );
-        if let FileLayout::MultiFile { files } = &self.file_layout {
-            if let Some(first_file) = files.first() {
-                let _ = writeln!(&mut summary, "first_file: {}", first_file.path.display());
-            }
+        if let FileLayout::MultiFile { files } = &self.file_layout
+            && let Some(first_file) = files.first()
+        {
+            let _ = writeln!(&mut summary, "first_file: {}", first_file.path.display());
         }
 
         summary.trim_end().to_owned()
@@ -213,6 +222,32 @@ impl TorrentMeta {
             .checked_mul(u64::from(self.piece_length))
             .ok_or_else(|| AppError::InvalidTorrent("piece offset calculation overflowed".into()))
     }
+}
+
+fn build_torrent_root_bytes(
+    info_bytes: &[u8],
+    trackers: &[String],
+    web_seeds: &[String],
+) -> Vec<u8> {
+    let mut entries = Vec::new();
+    let primary = trackers.first().map(String::as_bytes).unwrap_or_default();
+    entries.push((b"announce".to_vec(), bencode_bytes(primary)));
+    if trackers.len() > 1 {
+        let tiers = trackers
+            .iter()
+            .map(|tracker| bencode_list(vec![bencode_bytes(tracker.as_bytes())]))
+            .collect::<Vec<_>>();
+        entries.push((b"announce-list".to_vec(), bencode_list(tiers)));
+    }
+    if !web_seeds.is_empty() {
+        let urls = web_seeds
+            .iter()
+            .map(|seed| bencode_bytes(seed.as_bytes()))
+            .collect::<Vec<_>>();
+        entries.push((b"url-list".to_vec(), bencode_list(urls)));
+    }
+    entries.push((b"info".to_vec(), info_bytes.to_vec()));
+    bencode_dict(entries)
 }
 
 fn parse_trackers(
@@ -325,7 +360,7 @@ fn validate_path_segment(segment: &str, field: &str) -> Result<()> {
 }
 
 fn parse_piece_hashes(raw: &[u8]) -> Result<Vec<[u8; 20]>> {
-    if raw.len() % 20 != 0 {
+    if !raw.len().is_multiple_of(20) {
         return Err(AppError::InvalidTorrent(
             "info.pieces length must be a multiple of 20".into(),
         ));
@@ -371,6 +406,32 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.2} {}", UNITS[unit])
     }
+}
+
+fn bencode_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut encoded = format!("{}:", bytes.len()).into_bytes();
+    encoded.extend_from_slice(bytes);
+    encoded
+}
+
+fn bencode_list(values: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut encoded = vec![b'l'];
+    for value in values {
+        encoded.extend_from_slice(&value);
+    }
+    encoded.push(b'e');
+    encoded
+}
+
+fn bencode_dict(mut entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+    entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut encoded = vec![b'd'];
+    for (key, value) in entries {
+        encoded.extend_from_slice(&bencode_bytes(&key));
+        encoded.extend_from_slice(&value);
+    }
+    encoded.push(b'e');
+    encoded
 }
 
 #[cfg(test)]

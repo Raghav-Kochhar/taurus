@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_INITIAL_MESSAGES: usize = 24;
 const BLOCK_SIZE: u32 = 16 * 1024;
+const PIPELINE_DEPTH: usize = 4;
 const PIECE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const BLOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const UNCHOKE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -125,13 +127,20 @@ impl PeerSession {
         let expected_hash = meta
             .piece_hash(piece_index)
             .map_err(|err| classify_peer_error(piece_index, err))?;
-        let mut piece_data = Vec::with_capacity(piece_size as usize);
         let mut block_count = 0usize;
-        let mut begin = 0u32;
+        let mut next_request_begin = 0u32;
+        let mut inflight = HashMap::new();
+        let mut blocks = BTreeMap::new();
+        let total_blocks = usize::try_from(piece_size.div_ceil(BLOCK_SIZE)).map_err(|_| {
+            classify_peer_error(
+                piece_index,
+                AppError::DownloadFailed("piece block count overflowed".into()),
+            )
+        })?;
         let started_at = Instant::now();
         let mut last_progress = Instant::now();
 
-        while begin < piece_size {
+        while blocks.len() < total_blocks {
             if started_at.elapsed() > PIECE_DOWNLOAD_TIMEOUT
                 || last_progress.elapsed() > BLOCK_WAIT_TIMEOUT
             {
@@ -140,20 +149,34 @@ impl PeerSession {
                     detail: format!("piece {piece_index} stalled while waiting for block progress"),
                 });
             }
-            let request_length = (piece_size - begin).min(BLOCK_SIZE);
-            Message::Request {
-                index: piece_index,
-                begin,
-                length: request_length,
-            }
-            .write_to(&mut self.stream)
-            .map_err(|err| {
-                classify_peer_error(piece_index, peer_protocol_error(self.addr, err.to_string()))
-            })?;
 
-            let block = self
-                .wait_for_piece_block(piece_index, begin, request_length)
+            while inflight.len() < PIPELINE_DEPTH && next_request_begin < piece_size {
+                let request_length = (piece_size - next_request_begin).min(BLOCK_SIZE);
+                Message::Request {
+                    index: piece_index,
+                    begin: next_request_begin,
+                    length: request_length,
+                }
+                .write_to(&mut self.stream)
+                .map_err(|err| {
+                    classify_peer_error(
+                        piece_index,
+                        peer_protocol_error(self.addr, err.to_string()),
+                    )
+                })?;
+                inflight.insert(next_request_begin, request_length);
+                next_request_begin += request_length;
+            }
+
+            let (block_begin, block) = self
+                .wait_for_piece_block(piece_index, &inflight)
                 .map_err(|err| classify_peer_error(piece_index, err))?;
+            let Some(request_length) = inflight.remove(&block_begin) else {
+                return Err(PeerDownloadError::Retryable {
+                    piece_index,
+                    detail: format!("peer returned an unexpected block offset {block_begin}"),
+                });
+            };
             if block.len() != request_length as usize {
                 return Err(PeerDownloadError::Retryable {
                     piece_index,
@@ -164,10 +187,14 @@ impl PeerSession {
                     ),
                 });
             }
-            piece_data.extend_from_slice(&block);
+            blocks.insert(block_begin, block);
             block_count += 1;
-            begin += request_length;
             last_progress = Instant::now();
+        }
+
+        let mut piece_data = Vec::with_capacity(piece_size as usize);
+        for block in blocks.into_values() {
+            piece_data.extend_from_slice(&block);
         }
 
         let actual_hash: [u8; 20] = Sha1::digest(&piece_data).into();
@@ -196,10 +223,12 @@ impl PeerSession {
         peer_id: [u8; 20],
         outbound: bool,
     ) -> Result<Self> {
-        let addr = stream.peer_addr().map_err(|source| AppError::PeerProtocol {
-            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
-            message: source.to_string(),
-        })?;
+        let addr = stream
+            .peer_addr()
+            .map_err(|source| AppError::PeerProtocol {
+                addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+                message: source.to_string(),
+            })?;
         stream
             .set_read_timeout(Some(IO_TIMEOUT))
             .map_err(|source| AppError::PeerConnect { addr, source })?;
@@ -219,10 +248,11 @@ impl PeerSession {
                 message: err.to_string(),
             })?
         } else {
-            let handshake = Handshake::read_from(&mut stream).map_err(|err| AppError::PeerProtocol {
-                addr,
-                message: err.to_string(),
-            })?;
+            let handshake =
+                Handshake::read_from(&mut stream).map_err(|err| AppError::PeerProtocol {
+                    addr,
+                    message: err.to_string(),
+                })?;
             Handshake::new(meta.info_hash, peer_id)
                 .write_to(&mut stream)
                 .map_err(|err| AppError::PeerProtocol {
@@ -357,17 +387,10 @@ impl PeerSession {
     fn wait_for_piece_block(
         &mut self,
         piece_index: u32,
-        begin: u32,
-        request_length: u32,
-    ) -> Result<Vec<u8>> {
+        inflight: &HashMap<u32, u32>,
+    ) -> Result<(u32, Vec<u8>)> {
         let deadline = Instant::now() + BLOCK_WAIT_TIMEOUT;
         while Instant::now() < deadline {
-            if Instant::now() >= deadline {
-                return Err(AppError::PeerProtocol {
-                    addr: self.addr,
-                    message: "timed out waiting for requested block".into(),
-                });
-            }
             match Message::read_from(&mut self.stream) {
                 Ok(message) => match message {
                     Message::Piece {
@@ -376,14 +399,20 @@ impl PeerSession {
                         block,
                     } => {
                         self.observed_messages += 1;
-                        if index != piece_index || block_begin != begin {
+                        if index != piece_index {
+                            return Err(AppError::PeerProtocol {
+                                addr: self.addr,
+                                message: format!("peer returned unexpected block piece {index}"),
+                            });
+                        }
+                        let Some(request_length) = inflight.get(&block_begin).copied() else {
                             return Err(AppError::PeerProtocol {
                                 addr: self.addr,
                                 message: format!(
                                     "peer returned unexpected block (piece={index}, begin={block_begin})"
                                 ),
                             });
-                        }
+                        };
                         if block.len() > request_length as usize {
                             return Err(AppError::PeerProtocol {
                                 addr: self.addr,
@@ -394,7 +423,7 @@ impl PeerSession {
                                 ),
                             });
                         }
-                        return Ok(block);
+                        return Ok((block_begin, block));
                     }
                     other => self.handle_message(other),
                 },
@@ -427,7 +456,10 @@ impl PeerSession {
             Message::NotInterested => self.interested = false,
             Message::Have(index) => self.availability.register_have(index),
             Message::Bitfield(bitfield) => self.availability.set_bitfield(bitfield),
-            Message::Request { .. } | Message::Cancel { .. } | Message::Port(_) => {}
+            Message::Request { .. }
+            | Message::Cancel { .. }
+            | Message::Port(_)
+            | Message::Extended { .. } => {}
             Message::Piece { .. } => {}
         }
     }

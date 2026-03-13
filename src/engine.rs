@@ -16,6 +16,7 @@ use crate::pieces::PieceTracker;
 use crate::torrent::TorrentMeta;
 use crate::tracker::{TrackerAnnounce, TrackerClient, TrackerResponse};
 use crate::webseed::WebSeedClient;
+use sha1::{Digest, Sha1};
 
 const INBOUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INBOUND_WAIT_GRACE: Duration = Duration::from_secs(3);
@@ -65,6 +66,14 @@ struct InboundPeerListener {
     handle: thread::JoinHandle<()>,
 }
 
+struct WorkerRegistry<'a> {
+    senders: &'a mut Vec<mpsc::Sender<WorkerCommand>>,
+    live: &'a mut Vec<bool>,
+    busy: &'a mut Vec<bool>,
+    availability: &'a mut Vec<PeerAvailabilitySnapshot>,
+    piece_blacklist: &'a mut HashMap<usize, HashSet<u32>>,
+}
+
 impl DownloadEngine {
     pub fn new(
         meta: TorrentMeta,
@@ -88,8 +97,27 @@ impl DownloadEngine {
         out_dir: &Path,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
+        Self::new_with_reserved_listener(
+            meta,
+            tracker_response,
+            announce,
+            out_dir,
+            None,
+            diagnostics,
+        )
+    }
+
+    pub fn new_with_reserved_listener(
+        meta: TorrentMeta,
+        tracker_response: &TrackerResponse,
+        announce: TrackerAnnounce,
+        out_dir: &Path,
+        reserved_listener: Option<TcpListener>,
+        diagnostics: Diagnostics,
+    ) -> Result<Self> {
         let meta = Arc::new(meta);
         let output = DiskWriter::prepare_output(&meta, out_dir)?;
+        let tracker = initialize_tracker_from_disk(&meta, &output, diagnostics)?;
         let web_seeds = meta
             .web_seeds
             .iter()
@@ -101,9 +129,17 @@ impl DownloadEngine {
                 }
             })
             .collect::<Vec<_>>();
-        let (sessions, connected_addrs) =
-            connect_peer_sessions(&meta, tracker_response, announce.peer_id, diagnostics)?;
-        let inbound_listener = InboundPeerListener::bind(announce.port, diagnostics);
+        let (sessions, connected_addrs) = connect_peer_sessions(
+            &meta,
+            tracker_response,
+            announce.peer_id,
+            !web_seeds.is_empty(),
+            diagnostics,
+        )?;
+        let inbound_listener = match reserved_listener {
+            Some(listener) => InboundPeerListener::from_listener(listener, diagnostics),
+            None => InboundPeerListener::bind(announce.port, diagnostics),
+        };
 
         if sessions.is_empty() && web_seeds.is_empty() && inbound_listener.is_none() {
             return Err(AppError::DownloadFailed(
@@ -113,7 +149,7 @@ impl DownloadEngine {
         }
 
         Ok(Self {
-            tracker: PieceTracker::new(&meta),
+            tracker,
             meta,
             announce,
             diagnostics,
@@ -160,11 +196,13 @@ impl DownloadEngine {
                 session,
                 Arc::clone(&self.meta),
                 result_tx.clone(),
-                &mut worker_senders,
-                &mut worker_live,
-                &mut worker_busy,
-                &mut worker_availability,
-                &mut worker_piece_blacklist,
+                WorkerRegistry {
+                    senders: &mut worker_senders,
+                    live: &mut worker_live,
+                    busy: &mut worker_busy,
+                    availability: &mut worker_availability,
+                    piece_blacklist: &mut worker_piece_blacklist,
+                },
                 self.diagnostics,
             );
         }
@@ -395,11 +433,13 @@ impl DownloadEngine {
                         session,
                         Arc::clone(&self.meta),
                         result_tx.clone(),
-                        worker_senders,
-                        worker_live,
-                        worker_busy,
-                        worker_availability,
-                        worker_piece_blacklist,
+                        WorkerRegistry {
+                            senders: worker_senders,
+                            live: worker_live,
+                            busy: worker_busy,
+                            availability: worker_availability,
+                            piece_blacklist: worker_piece_blacklist,
+                        },
                         self.diagnostics,
                     );
                     added_any = true;
@@ -503,6 +543,52 @@ impl DownloadEngine {
     }
 }
 
+fn initialize_tracker_from_disk(
+    meta: &TorrentMeta,
+    output: &OutputLayout,
+    diagnostics: Diagnostics,
+) -> Result<PieceTracker> {
+    let mut tracker = PieceTracker::new(meta);
+
+    for piece_index in 0..meta.piece_count() {
+        let piece_index = u32::try_from(piece_index)
+            .map_err(|_| AppError::DownloadFailed("piece index overflowed u32".into()))?;
+        let piece = DiskWriter::read_piece(output, meta, piece_index)?;
+        let actual_hash: [u8; 20] = Sha1::digest(&piece).into();
+        let expected_hash = meta.piece_hash(piece_index)?;
+        if actual_hash == expected_hash {
+            tracker.mark_complete(piece_index)?;
+            diagnostics.emit(
+                "resume_piece_verified",
+                format!("piece={piece_index} source=disk"),
+            );
+        } else if piece.iter().any(|byte| *byte != 0) {
+            diagnostics.emit(
+                "resume_piece_invalid",
+                format!(
+                    "piece={} expected={} actual={}",
+                    piece_index,
+                    hex::encode(expected_hash),
+                    hex::encode(actual_hash)
+                ),
+            );
+        }
+    }
+
+    if tracker.completed_count() > 0 {
+        diagnostics.emit(
+            "resume_scan_summary",
+            format!(
+                "verified_pieces={} total_pieces={}",
+                tracker.completed_count(),
+                tracker.total_count()
+            ),
+        );
+    }
+
+    Ok(tracker)
+}
+
 impl Drop for DownloadEngine {
     fn drop(&mut self) {
         if let Some(listener) = self.inbound_listener.take() {
@@ -525,13 +611,20 @@ fn connect_peer_sessions(
     meta: &TorrentMeta,
     tracker_response: &TrackerResponse,
     peer_id: [u8; 20],
+    allow_fast_webseed_fallback: bool,
     diagnostics: Diagnostics,
 ) -> Result<(Vec<PeerSession>, HashSet<std::net::SocketAddr>)> {
-    const TARGET_CONNECTED_SESSIONS: usize = 6;
+    let target_connected_sessions = if allow_fast_webseed_fallback { 2 } else { 6 };
+    let bootstrap_attempt_limit = if allow_fast_webseed_fallback { 4 } else { 16 };
     let mut sessions = Vec::new();
     let mut connected_addrs = HashSet::new();
     let mut last_error = None;
-    for addr in tracker_response.peers.iter().copied().take(16) {
+    for addr in tracker_response
+        .peers
+        .iter()
+        .copied()
+        .take(bootstrap_attempt_limit)
+    {
         match PeerSession::connect(addr, meta, peer_id) {
             Ok(session) => {
                 diagnostics.emit(
@@ -540,7 +633,7 @@ fn connect_peer_sessions(
                 );
                 connected_addrs.insert(addr);
                 sessions.push(session);
-                if sessions.len() >= TARGET_CONNECTED_SESSIONS {
+                if sessions.len() >= target_connected_sessions {
                     break;
                 }
             }
@@ -568,21 +661,17 @@ fn spawn_worker(
     session: PeerSession,
     meta: Arc<TorrentMeta>,
     result_tx: mpsc::Sender<WorkerResult>,
-    worker_senders: &mut Vec<mpsc::Sender<WorkerCommand>>,
-    worker_live: &mut Vec<bool>,
-    worker_busy: &mut Vec<bool>,
-    worker_availability: &mut Vec<PeerAvailabilitySnapshot>,
-    worker_piece_blacklist: &mut HashMap<usize, HashSet<u32>>,
+    registry: WorkerRegistry<'_>,
     diagnostics: Diagnostics,
 ) {
-    let worker_id = worker_senders.len();
+    let worker_id = registry.senders.len();
     let initial_availability = session.availability_snapshot();
     let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
-    worker_senders.push(command_tx);
-    worker_live.push(true);
-    worker_busy.push(false);
-    worker_availability.push(initial_availability);
-    worker_piece_blacklist.entry(worker_id).or_default();
+    registry.senders.push(command_tx);
+    registry.live.push(true);
+    registry.busy.push(false);
+    registry.availability.push(initial_availability);
+    registry.piece_blacklist.entry(worker_id).or_default();
 
     thread::spawn(move || {
         worker_loop(worker_id, session, meta, command_rx, result_tx, diagnostics)
@@ -739,15 +828,19 @@ impl DownloadEngine {
             let addr = match stream.peer_addr() {
                 Ok(addr) => addr,
                 Err(err) => {
-                    self.diagnostics
-                        .emit("inbound_peer_rejected", format!("addr=<unknown> error={err}"));
+                    self.diagnostics.emit(
+                        "inbound_peer_rejected",
+                        format!("addr=<unknown> error={err}"),
+                    );
                     continue;
                 }
             };
 
             if self.connected_addrs.contains(&addr) {
-                self.diagnostics
-                    .emit("inbound_peer_rejected", format!("addr={addr} error=duplicate"));
+                self.diagnostics.emit(
+                    "inbound_peer_rejected",
+                    format!("addr={addr} error=duplicate"),
+                );
                 continue;
             }
 
@@ -760,11 +853,13 @@ impl DownloadEngine {
                         session,
                         Arc::clone(&self.meta),
                         result_tx.clone(),
-                        worker_senders,
-                        worker_live,
-                        worker_busy,
-                        worker_availability,
-                        worker_piece_blacklist,
+                        WorkerRegistry {
+                            senders: worker_senders,
+                            live: worker_live,
+                            busy: worker_busy,
+                            availability: worker_availability,
+                            piece_blacklist: worker_piece_blacklist,
+                        },
                         self.diagnostics,
                     );
                 }
@@ -789,22 +884,19 @@ impl InboundPeerListener {
                 return None;
             }
         };
+        Self::from_listener(listener, diagnostics)
+    }
 
+    fn from_listener(listener: TcpListener, diagnostics: Diagnostics) -> Option<Self> {
         if let Err(err) = listener.set_nonblocking(true) {
-            diagnostics.emit(
-                "inbound_listener_failure",
-                format!("port={port} error={err}"),
-            );
+            diagnostics.emit("inbound_listener_failure", format!("error={err}"));
             return None;
         }
 
         let bound_addr = match listener.local_addr() {
             Ok(addr) => addr,
             Err(err) => {
-                diagnostics.emit(
-                    "inbound_listener_failure",
-                    format!("port={port} error={err}"),
-                );
+                diagnostics.emit("inbound_listener_failure", format!("error={err}"));
                 return None;
             }
         };

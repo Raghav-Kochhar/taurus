@@ -87,6 +87,12 @@ pub fn parse_root_dict(input: &[u8]) -> Result<BencodeDict<'_>> {
     Ok(root)
 }
 
+pub fn parse_value_prefix(input: &[u8]) -> Result<(Bencode<'_>, usize)> {
+    let mut parser = ParserState::new(input);
+    let value = parser.parse_value()?;
+    Ok((value, parser.pos))
+}
+
 fn display_key(key: &[u8]) -> String {
     String::from_utf8_lossy(key).into_owned()
 }
@@ -165,7 +171,7 @@ impl<'a> ParserState<'a> {
 
     fn parse_bytes(&mut self) -> Result<Bencode<'a>> {
         let start = self.pos;
-        while matches!(self.peek_byte()?, b'0'..=b'9') {
+        while self.peek_byte()?.is_ascii_digit() {
             self.pos += 1;
         }
         let len_raw = std::str::from_utf8(&self.input[start..self.pos]).map_err(|_| {
