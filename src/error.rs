@@ -19,6 +19,8 @@ pub enum AppError {
     InvalidBencode(String),
     #[error("tracker URL is not supported: {0}")]
     UnsupportedTrackerUrl(String),
+    #[error("failed to resolve tracker address for {url}: {message}")]
+    TrackerResolve { url: String, message: String },
     #[error("failed to announce to tracker {url}: {source}")]
     TrackerRequest {
         url: String,
@@ -32,6 +34,10 @@ pub enum AppError {
     },
     #[error("tracker reported failure: {0}")]
     TrackerFailure(String),
+    #[error("UDP tracker protocol error for {url}: {message}")]
+    UdpTrackerProtocol { url: String, message: String },
+    #[error("all trackers failed: {details}")]
+    AllTrackersFailed { details: String },
     #[error("failed to connect to peer {addr}: {source}")]
     PeerConnect {
         addr: std::net::SocketAddr,

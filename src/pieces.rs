@@ -25,9 +25,21 @@ impl PieceTracker {
     }
 
     pub fn next_missing_piece(&self) -> Option<u32> {
+        self.next_missing_piece_for(|_| true)
+    }
+
+    pub fn next_missing_piece_for<F>(&self, mut predicate: F) -> Option<u32>
+    where
+        F: FnMut(u32) -> bool,
+    {
         self.statuses
             .iter()
-            .position(|status| *status == PieceStatus::Missing)
+            .enumerate()
+            .find(|(index, status)| {
+                *status == &PieceStatus::Missing
+                    && u32::try_from(*index).map(&mut predicate).unwrap_or(false)
+            })
+            .map(|(index, _)| index)
             .and_then(|index| u32::try_from(index).ok())
     }
 
@@ -51,6 +63,15 @@ impl PieceTracker {
 
     pub fn reset_missing(&mut self, piece_index: u32) -> Result<()> {
         *self.status_mut(piece_index)? = PieceStatus::Missing;
+        Ok(())
+    }
+
+    pub fn reset_missing_without_penalty(&mut self, piece_index: u32) -> Result<()> {
+        let index = self.index(piece_index)?;
+        *self.status_mut(piece_index)? = PieceStatus::Missing;
+        if self.attempts[index] > 0 {
+            self.attempts[index] -= 1;
+        }
         Ok(())
     }
 

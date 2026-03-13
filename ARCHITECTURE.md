@@ -20,14 +20,14 @@ This is a living document. It should be updated when the design changes in a mea
 The first version is not trying to compete with mature torrent clients. It is trying to:
 
 - parse a `.torrent` file
-- contact an HTTP tracker
+- contact HTTP or UDP trackers
 - connect to peers over TCP
 - download pieces
 - verify piece integrity
 - write the resulting data to disk
 - report progress in a CLI-friendly way
 
-The client should be understandable, testable, and built on clear protocol boundaries.
+The client should be understandable, testable, and built on clear protocol boundaries. It should also interoperate with common real-world torrents instead of only narrowly controlled fixtures.
 
 ## Why this product shape
 
@@ -108,7 +108,7 @@ The minimum viable product should support the following end-to-end flow:
 2. Parse bencoded metadata.
 3. Extract the tracker URL and info dictionary.
 4. Compute the torrent `info_hash`.
-5. Announce to an HTTP tracker.
+5. Announce to one or more HTTP/UDP trackers.
 6. Parse the returned peer list.
 7. Connect to peers over TCP.
 8. Perform the BitTorrent handshake.
@@ -124,17 +124,17 @@ The minimum viable product should support the following end-to-end flow:
 To keep the implementation realistic and small, the first version should intentionally limit scope:
 
 - `.torrent` files only
-- HTTP trackers only
+- HTTP and UDP trackers only
 - TCP peers only
 - basic progress logging only
 - sequential or otherwise simple piece selection
 - single output process with no background daemon
 
-We should also consider one more narrowing constraint early:
+We should still keep the implementation intentionally conservative:
 
-- support single-file torrents first, or explicitly reject multi-file torrents with a clear error until file layout support is implemented
-
-This is a good tradeoff because multi-file output introduces path handling, directory creation, and file offset mapping complexity that is unrelated to proving the core download engine.
+- `.torrent` files only
+- no magnet links, DHT, PEX, uTP, encryption, resume, or seeding
+- piece-level scheduling before any block-pipelining optimization
 
 ## User experience target
 
@@ -237,10 +237,11 @@ Tracker communication.
 
 Responsibilities:
 
-- build HTTP announce requests
+- build HTTP and UDP announce requests
 - encode query parameters correctly
 - parse tracker responses
-- normalize the peer list into usable socket addresses
+- normalize IPv4 and IPv6 peer lists into usable socket addresses
+- fall back across `announce` and `announce-list` tracker candidates
 
 ### `wire.rs`
 
@@ -285,8 +286,8 @@ Responsibilities:
 
 - create output files and directories as needed
 - map verified piece data to file offsets
-- perform writes safely
-- abstract future multi-file layout logic from the rest of the engine
+- split writes safely across multi-file boundaries
+- enforce safe relative paths for torrent file layouts
 
 ### `engine.rs`
 
@@ -442,8 +443,10 @@ Optional for the MVP:
 The tracker side needs:
 
 - HTTP announce
-- compact peer list parsing if returned
+- UDP announce (BEP 15 minimum flow)
+- compact IPv4/IPv6 peer list parsing if returned
 - basic failure message handling
+- fallback across tracker candidates
 
 ## Dependency strategy
 
@@ -596,7 +599,6 @@ The first milestone is successful if all of the following are true:
 
 After the MVP is stable, likely extensions are:
 
-- multi-file torrent support
 - resume support
 - seeding after completion
 - better piece selection
@@ -618,10 +620,18 @@ These should be added only after the current architecture proves stable under re
 
 ## Current status
 
-Current status at document creation:
+Current status:
 
-- project scaffold created with `cargo new --bin`
-- no protocol implementation yet
-- architecture direction established in this document
+- `.torrent` metadata parsing implemented
+- HTTP and UDP tracker announce implemented, including `announce-list` fallback and `peers6`
+- single-file and multi-file disk output implemented
+- central worker-based engine implemented with availability-aware scheduling
+- repo-contained validation suite implemented
 
-This document is the reference point for the next implementation step: scaffolding the crate structure and adding the first metadata parsing path.
+Remaining major gaps relative to a mature client:
+
+- resume support
+- seeding after completion
+- magnet links
+- DHT / PEX / uTP / encryption
+- smarter block-level scheduling and broader real-world interoperability hardening

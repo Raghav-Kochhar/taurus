@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::bencode::parse_root_dict;
 use sha1::{Digest, Sha1};
@@ -9,6 +10,7 @@ use crate::error::{AppError, Result};
 #[derive(Debug, Clone)]
 pub struct TorrentMeta {
     pub announce: String,
+    pub trackers: Vec<String>,
     pub info_hash: [u8; 20],
     pub piece_length: u32,
     pub piece_hashes: Vec<[u8; 20]>,
@@ -44,6 +46,7 @@ impl TorrentMeta {
 
         let announce = root.get_required_bytes(b"announce")?;
         let announce = decode_utf8(announce, "announce")?;
+        let trackers = parse_trackers(&root, &announce)?;
 
         let info = root.get_required_dict(b"info")?;
         let info_hash = Sha1::digest(info.raw_value).into();
@@ -77,6 +80,10 @@ impl TorrentMeta {
                         })?,
                         "info.files.path",
                     )?;
+                    validate_path_segment(
+                        &segment,
+                        &format!("info.files[{index}].path[{part_index}]"),
+                    )?;
                     file_path.push(segment);
                 }
 
@@ -98,6 +105,7 @@ impl TorrentMeta {
 
         Ok(Self {
             announce,
+            trackers,
             info_hash,
             piece_length,
             piece_hashes,
@@ -121,7 +129,8 @@ impl TorrentMeta {
         let _ = writeln!(&mut summary, "torrent: {}", torrent_path.display());
         let _ = writeln!(&mut summary, "output: {}", out_dir.display());
         let _ = writeln!(&mut summary, "name: {}", self.name);
-        let _ = writeln!(&mut summary, "announce: {}", self.announce);
+        let _ = writeln!(&mut summary, "primary_tracker: {}", self.announce);
+        let _ = writeln!(&mut summary, "tracker_count: {}", self.trackers.len());
         let _ = writeln!(&mut summary, "info_hash: {}", hex::encode(self.info_hash));
         let _ = writeln!(&mut summary, "piece_length: {} bytes", self.piece_length);
         let _ = writeln!(&mut summary, "pieces: {}", self.piece_hashes.len());
@@ -133,6 +142,11 @@ impl TorrentMeta {
         );
         let _ = writeln!(&mut summary, "layout: {file_mode}");
         let _ = writeln!(&mut summary, "files: {file_count}");
+        let _ = writeln!(
+            &mut summary,
+            "output_root: {}",
+            out_dir.join(&self.name).display()
+        );
         if let FileLayout::MultiFile { files } = &self.file_layout {
             if let Some(first_file) = files.first() {
                 let _ = writeln!(&mut summary, "first_file: {}", first_file.path.display());
@@ -179,6 +193,71 @@ impl TorrentMeta {
         self.piece_hashes.get(piece_index).copied().ok_or_else(|| {
             AppError::InvalidTorrent(format!("piece index {piece_index} is out of range"))
         })
+    }
+}
+
+fn parse_trackers(
+    root: &crate::bencode::BencodeDict<'_>,
+    primary_announce: &str,
+) -> Result<Vec<String>> {
+    let mut trackers = Vec::new();
+    let mut seen = HashSet::new();
+    push_unique_tracker(&mut trackers, &mut seen, primary_announce);
+
+    if let Some(raw_announce_list) = root.get(b"announce-list") {
+        let tiers = raw_announce_list.as_list().ok_or_else(|| {
+            AppError::InvalidTorrent("announce-list must be a list of tracker tiers".into())
+        })?;
+        for (tier_index, tier) in tiers.iter().enumerate() {
+            let urls = tier.as_list().ok_or_else(|| {
+                AppError::InvalidTorrent(format!(
+                    "announce-list[{tier_index}] must be a list of tracker URLs"
+                ))
+            })?;
+            for (url_index, url) in urls.iter().enumerate() {
+                let tracker = decode_utf8(
+                    url.as_bytes().ok_or_else(|| {
+                        AppError::InvalidTorrent(format!(
+                            "announce-list[{tier_index}][{url_index}] must be bytes"
+                        ))
+                    })?,
+                    "announce-list",
+                )?;
+                push_unique_tracker(&mut trackers, &mut seen, &tracker);
+            }
+        }
+    }
+
+    Ok(trackers)
+}
+
+fn push_unique_tracker(trackers: &mut Vec<String>, seen: &mut HashSet<String>, tracker: &str) {
+    let tracker = tracker.trim();
+    if tracker.is_empty() {
+        return;
+    }
+    if seen.insert(tracker.to_owned()) {
+        trackers.push(tracker.to_owned());
+    }
+}
+
+fn validate_path_segment(segment: &str, field: &str) -> Result<()> {
+    let path = Path::new(segment);
+    let mut components = path.components();
+    let first = components
+        .next()
+        .ok_or_else(|| AppError::InvalidTorrent(format!("{field} must not be empty")))?;
+    if components.next().is_some() {
+        return Err(AppError::InvalidTorrent(format!(
+            "{field} must be a single relative path segment"
+        )));
+    }
+
+    match first {
+        Component::Normal(_) => Ok(()),
+        _ => Err(AppError::InvalidTorrent(format!(
+            "{field} must be a single relative path segment"
+        ))),
     }
 }
 
@@ -233,9 +312,11 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use sha1::{Digest, Sha1};
 
-    use super::TorrentMeta;
+    use super::{FileLayout, TorrentMeta};
 
     const EXPECTED_INFO_HASH: &str = "9d64298c793dfe3f6ada84a99bff0025ed565618";
 
@@ -258,11 +339,79 @@ mod tests {
         build_torrent(&pieces)
     }
 
+    fn valid_multi_file_torrent() -> Vec<u8> {
+        let piece = Sha1::digest(b"abcd");
+        let files = bencode_list(vec![
+            bencode_dict(vec![
+                (b"length".to_vec(), bencode_int(4)),
+                (
+                    b"path".to_vec(),
+                    bencode_list(vec![bencode_bytes(b"dir"), bencode_bytes(b"a.bin")]),
+                ),
+            ]),
+            bencode_dict(vec![
+                (b"length".to_vec(), bencode_int(4)),
+                (
+                    b"path".to_vec(),
+                    bencode_list(vec![bencode_bytes(b"dir"), bencode_bytes(b"b.bin")]),
+                ),
+            ]),
+        ]);
+        let info = bencode_dict(vec![
+            (b"files".to_vec(), files),
+            (b"name".to_vec(), bencode_bytes(b"bundle")),
+            (b"piece length".to_vec(), bencode_int(4)),
+            (b"pieces".to_vec(), bencode_bytes(&piece)),
+        ]);
+        bencode_dict(vec![
+            (b"announce".to_vec(), bencode_bytes(b"http://tracker.test")),
+            (
+                b"announce-list".to_vec(),
+                bencode_list(vec![
+                    bencode_list(vec![bencode_bytes(b"http://tracker.test")]),
+                    bencode_list(vec![bencode_bytes(b"udp://tracker:80")]),
+                ]),
+            ),
+            (b"info".to_vec(), info),
+        ])
+    }
+
+    fn bencode_int(value: i64) -> Vec<u8> {
+        format!("i{value}e").into_bytes()
+    }
+
+    fn bencode_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut encoded = format!("{}:", bytes.len()).into_bytes();
+        encoded.extend_from_slice(bytes);
+        encoded
+    }
+
+    fn bencode_list(items: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut encoded = vec![b'l'];
+        for item in items {
+            encoded.extend_from_slice(&item);
+        }
+        encoded.push(b'e');
+        encoded
+    }
+
+    fn bencode_dict(mut entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let mut encoded = vec![b'd'];
+        for (key, value) in entries {
+            encoded.extend_from_slice(&bencode_bytes(&key));
+            encoded.extend_from_slice(&value);
+        }
+        encoded.push(b'e');
+        encoded
+    }
+
     #[test]
     fn parses_single_file_torrent_and_matches_expected_hash() {
         let meta = TorrentMeta::from_bytes(&valid_torrent()).unwrap();
 
         assert_eq!(meta.announce, "http://tracker.test");
+        assert_eq!(meta.trackers, vec!["http://tracker.test".to_string()]);
         assert_eq!(meta.name, "sample.bin");
         assert_eq!(meta.piece_length, 4);
         assert_eq!(meta.piece_count(), 3);
@@ -291,5 +440,41 @@ mod tests {
         let meta = TorrentMeta::from_bytes(&valid_torrent()).unwrap();
         let err = meta.piece_hash(10).unwrap_err().to_string();
         assert!(err.contains("out of range"));
+    }
+
+    #[test]
+    fn parses_announce_list_and_multi_file_layout() {
+        let meta = TorrentMeta::from_bytes(&valid_multi_file_torrent()).unwrap();
+
+        assert_eq!(
+            meta.trackers,
+            vec![
+                "http://tracker.test".to_string(),
+                "udp://tracker:80".to_string()
+            ]
+        );
+
+        match meta.file_layout {
+            FileLayout::MultiFile { files } => {
+                assert_eq!(files.len(), 2);
+                assert_eq!(files[0].path, PathBuf::from("dir").join("a.bin"));
+                assert_eq!(files[1].path, PathBuf::from("dir").join("b.bin"));
+            }
+            FileLayout::SingleFile { .. } => panic!("expected multi-file layout"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_multi_file_path_segments() {
+        let invalid_torrents = [
+            b"d8:announce19:http://tracker.test4:infod5:filesld6:lengthi4e4:pathl2:..eee4:name6:bundle12:piece lengthi4e6:pieces20:\x81\xfe\x8b\xfe\x87Wl>\xcb\"Bo\x8eW\x84s\x82\x91z\xcfee".to_vec(),
+            b"d8:announce19:http://tracker.test4:infod5:filesld6:lengthi4e4:pathl11:nested/patheee4:name6:bundle12:piece lengthi4e6:pieces20:\x81\xfe\x8b\xfe\x87Wl>\xcb\"Bo\x8eW\x84s\x82\x91z\xcfee".to_vec(),
+            b"d8:announce19:http://tracker.test4:infod5:filesld6:lengthi4e4:pathl9:/absoluteeee4:name6:bundle12:piece lengthi4e6:pieces20:\x81\xfe\x8b\xfe\x87Wl>\xcb\"Bo\x8eW\x84s\x82\x91z\xcfee".to_vec(),
+        ];
+
+        for torrent in invalid_torrents {
+            let err = TorrentMeta::from_bytes(&torrent).unwrap_err().to_string();
+            assert!(err.contains("single relative path segment"), "{err}");
+        }
     }
 }

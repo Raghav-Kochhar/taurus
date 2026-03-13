@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,11 @@ pub struct FakeTracker {
     handle: Option<JoinHandle<()>>,
 }
 
+pub struct FakeUdpTracker {
+    announce_url: String,
+    handle: Option<JoinHandle<()>>,
+}
+
 pub struct FakePeer {
     pub addr: SocketAddr,
     handle: Option<JoinHandle<()>>,
@@ -31,27 +37,31 @@ pub struct TestTempDir {
     path: PathBuf,
 }
 
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 pub fn build_single_file_torrent_bytes(
     announce_url: &str,
     name: &str,
     piece_length: u32,
     data: &[u8],
 ) -> Vec<u8> {
-    let pieces = data
-        .chunks(piece_length as usize)
-        .flat_map(|chunk| Sha1::digest(chunk).to_vec())
-        .collect::<Vec<_>>();
-    let info = bencode_dict(vec![
-        (b"length".to_vec(), bencode_int(data.len() as i64)),
-        (b"name".to_vec(), bencode_bytes(name.as_bytes())),
-        (b"piece length".to_vec(), bencode_int(piece_length as i64)),
-        (b"pieces".to_vec(), bencode_bytes(&pieces)),
-    ]);
+    build_torrent_bytes(
+        announce_url,
+        &[],
+        name,
+        piece_length,
+        vec![(PathBuf::from(name), data.to_vec())],
+    )
+}
 
-    bencode_dict(vec![
-        (b"announce".to_vec(), bencode_bytes(announce_url.as_bytes())),
-        (b"info".to_vec(), info),
-    ])
+pub fn build_multi_file_torrent_bytes(
+    announce_url: &str,
+    announce_list: &[&str],
+    name: &str,
+    piece_length: u32,
+    files: Vec<(PathBuf, Vec<u8>)>,
+) -> Vec<u8> {
+    build_torrent_bytes(announce_url, announce_list, name, piece_length, files)
 }
 
 pub fn piece_slices(data: &[u8], piece_length: u32) -> Vec<Vec<u8>> {
@@ -65,10 +75,12 @@ pub fn temp_dir() -> TestTempDir {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis();
+    let unique = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "torrent-cli-tests-{}-{}",
+        "torrent-cli-tests-{}-{}-{}",
         std::process::id(),
-        millis
+        millis,
+        unique,
     ));
     fs::create_dir_all(&path).unwrap();
     TestTempDir { path }
@@ -76,13 +88,28 @@ pub fn temp_dir() -> TestTempDir {
 
 impl FakeTracker {
     pub fn success(peers: Vec<SocketAddr>) -> Self {
+        Self::with_body(tracker_success_body(&peers, &[]))
+    }
+
+    pub fn success_with_peers6(peers: Vec<SocketAddr>, peers6: Vec<SocketAddr>) -> Self {
+        Self::with_body(tracker_success_body(&peers, &peers6))
+    }
+
+    pub fn failure(message: &str) -> Self {
+        Self::with_body(tracker_failure_body(message))
+    }
+
+    pub fn announce_url(&self) -> &str {
+        &self.announce_url
+    }
+
+    fn with_body(body: Vec<u8>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let announce_url = format!("http://{addr}/announce");
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = read_http_request(&mut stream);
-                let body = tracker_success_body(&peers);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -97,22 +124,58 @@ impl FakeTracker {
             handle: Some(handle),
         }
     }
+}
 
-    pub fn failure(message: &str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let announce_url = format!("http://{addr}/announce");
-        let message = message.to_owned();
+impl Drop for FakeTracker {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl FakeUdpTracker {
+    pub fn success(peers: Vec<SocketAddr>) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let announce_url = format!("udp://{addr}/announce");
         let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let _ = read_http_request(&mut stream);
-                let body = tracker_failure_body(&message);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&body);
+            let mut buffer = [0_u8; 2048];
+            if let Ok((len, remote)) = socket.recv_from(&mut buffer) {
+                if len >= 16 {
+                    let transaction_id =
+                        i32::from_be_bytes(buffer[12..16].try_into().expect("length checked"));
+                    let mut response = Vec::with_capacity(16);
+                    response.extend_from_slice(&0_i32.to_be_bytes());
+                    response.extend_from_slice(&transaction_id.to_be_bytes());
+                    response.extend_from_slice(&0x0102030405060708_i64.to_be_bytes());
+                    let _ = socket.send_to(&response, remote);
+                }
+            }
+
+            if let Ok((len, remote)) = socket.recv_from(&mut buffer) {
+                if len >= 98 {
+                    let transaction_id =
+                        i32::from_be_bytes(buffer[12..16].try_into().expect("length checked"));
+                    let mut response = Vec::new();
+                    response.extend_from_slice(&1_i32.to_be_bytes());
+                    response.extend_from_slice(&transaction_id.to_be_bytes());
+                    response.extend_from_slice(&60_u32.to_be_bytes());
+                    response.extend_from_slice(&0_u32.to_be_bytes());
+                    response.extend_from_slice(&(peers.len() as u32).to_be_bytes());
+                    for peer in peers {
+                        match peer {
+                            SocketAddr::V4(v4) => {
+                                response.extend_from_slice(&v4.ip().octets());
+                                response.extend_from_slice(&v4.port().to_be_bytes());
+                            }
+                            SocketAddr::V6(_) => {
+                                panic!("UDP tracker test only supports IPv4 peers")
+                            }
+                        }
+                    }
+                    let _ = socket.send_to(&response, remote);
+                }
             }
         });
 
@@ -127,7 +190,7 @@ impl FakeTracker {
     }
 }
 
-impl Drop for FakeTracker {
+impl Drop for FakeUdpTracker {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -137,11 +200,31 @@ impl Drop for FakeTracker {
 
 impl FakePeer {
     pub fn spawn(piece_data: Vec<Vec<u8>>, total_pieces: usize, behavior: PeerBehavior) -> Self {
+        Self::spawn_with_available(
+            piece_data,
+            total_pieces,
+            (0..u32::try_from(total_pieces).unwrap()).collect(),
+            behavior,
+        )
+    }
+
+    pub fn spawn_with_available(
+        piece_data: Vec<Vec<u8>>,
+        total_pieces: usize,
+        available_pieces: Vec<u32>,
+        behavior: PeerBehavior,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let _ = serve_peer(&mut stream, &piece_data, total_pieces, behavior);
+                let _ = serve_peer(
+                    &mut stream,
+                    &piece_data,
+                    total_pieces,
+                    &available_pieces,
+                    behavior,
+                );
             }
         });
 
@@ -172,10 +255,75 @@ impl Drop for TestTempDir {
     }
 }
 
+fn build_torrent_bytes(
+    announce_url: &str,
+    announce_list: &[&str],
+    name: &str,
+    piece_length: u32,
+    files: Vec<(PathBuf, Vec<u8>)>,
+) -> Vec<u8> {
+    let data = files
+        .iter()
+        .flat_map(|(_, contents)| contents.clone())
+        .collect::<Vec<_>>();
+    let pieces = data
+        .chunks(piece_length as usize)
+        .flat_map(|chunk| Sha1::digest(chunk).to_vec())
+        .collect::<Vec<_>>();
+
+    let info = if files.len() == 1 && files[0].0 == PathBuf::from(name) {
+        bencode_dict(vec![
+            (b"length".to_vec(), bencode_int(data.len() as i64)),
+            (b"name".to_vec(), bencode_bytes(name.as_bytes())),
+            (b"piece length".to_vec(), bencode_int(piece_length as i64)),
+            (b"pieces".to_vec(), bencode_bytes(&pieces)),
+        ])
+    } else {
+        let file_entries = files
+            .into_iter()
+            .map(|(path, contents)| {
+                let parts = path
+                    .components()
+                    .map(|component| {
+                        let value = component.as_os_str().to_string_lossy().into_owned();
+                        bencode_bytes(value.as_bytes())
+                    })
+                    .collect::<Vec<_>>();
+                bencode_dict(vec![
+                    (b"length".to_vec(), bencode_int(contents.len() as i64)),
+                    (b"path".to_vec(), bencode_list(parts)),
+                ])
+            })
+            .collect::<Vec<_>>();
+
+        bencode_dict(vec![
+            (b"files".to_vec(), bencode_list(file_entries)),
+            (b"name".to_vec(), bencode_bytes(name.as_bytes())),
+            (b"piece length".to_vec(), bencode_int(piece_length as i64)),
+            (b"pieces".to_vec(), bencode_bytes(&pieces)),
+        ])
+    };
+
+    let mut root_entries = vec![
+        (b"announce".to_vec(), bencode_bytes(announce_url.as_bytes())),
+        (b"info".to_vec(), info),
+    ];
+    if !announce_list.is_empty() {
+        let tiers = announce_list
+            .iter()
+            .map(|tracker| bencode_list(vec![bencode_bytes(tracker.as_bytes())]))
+            .collect::<Vec<_>>();
+        root_entries.push((b"announce-list".to_vec(), bencode_list(tiers)));
+    }
+
+    bencode_dict(root_entries)
+}
+
 fn serve_peer(
     stream: &mut TcpStream,
     piece_data: &[Vec<u8>],
     total_pieces: usize,
+    available_pieces: &[u32],
     behavior: PeerBehavior,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let handshake = Handshake::read_from(stream)?;
@@ -183,7 +331,7 @@ fn serve_peer(
 
     let bitfield = match behavior {
         PeerBehavior::NoPieces => vec![0; total_pieces.div_ceil(8)],
-        _ => make_bitfield(total_pieces, 0..piece_data.len() as u32),
+        _ => make_bitfield(total_pieces, available_pieces.iter().copied()),
     };
     Message::Bitfield(bitfield).write_to(stream)?;
     if !matches!(behavior, PeerBehavior::NeverUnchoke) {
@@ -201,9 +349,11 @@ fn serve_peer(
                 begin,
                 length,
             } => {
-                let mut block = piece_data[index as usize]
-                    [begin as usize..(begin + length) as usize]
-                    .to_vec();
+                if !available_pieces.contains(&index) {
+                    continue;
+                }
+                let mut block =
+                    piece_data[index as usize][begin as usize..(begin + length) as usize].to_vec();
                 let (response_index, response_begin) = match behavior {
                     PeerBehavior::WrongBlockMetadata => (index + 1, begin + 1),
                     _ => (index, begin),
@@ -240,7 +390,7 @@ fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
     request
 }
 
-fn tracker_success_body(peers: &[SocketAddr]) -> Vec<u8> {
+fn tracker_success_body(peers: &[SocketAddr], peers6: &[SocketAddr]) -> Vec<u8> {
     let compact = peers
         .iter()
         .flat_map(|addr| match addr {
@@ -249,14 +399,29 @@ fn tracker_success_body(peers: &[SocketAddr]) -> Vec<u8> {
                 bytes.extend_from_slice(&v4.port().to_be_bytes());
                 bytes
             }
-            SocketAddr::V6(_) => panic!("tests only support IPv4 peers"),
+            SocketAddr::V6(_) => panic!("tests only support IPv4 peers in peers"),
+        })
+        .collect::<Vec<_>>();
+    let compact6 = peers6
+        .iter()
+        .flat_map(|addr| match addr {
+            SocketAddr::V6(v6) => {
+                let mut bytes = v6.ip().octets().to_vec();
+                bytes.extend_from_slice(&v6.port().to_be_bytes());
+                bytes
+            }
+            SocketAddr::V4(_) => panic!("tests only support IPv6 peers in peers6"),
         })
         .collect::<Vec<_>>();
 
-    bencode_dict(vec![
+    let mut entries = vec![
         (b"interval".to_vec(), bencode_int(60)),
         (b"peers".to_vec(), bencode_bytes(&compact)),
-    ])
+    ];
+    if !compact6.is_empty() {
+        entries.push((b"peers6".to_vec(), bencode_bytes(&compact6)));
+    }
+    bencode_dict(entries)
 }
 
 fn tracker_failure_body(message: &str) -> Vec<u8> {
@@ -286,6 +451,15 @@ fn bencode_bytes(bytes: &[u8]) -> Vec<u8> {
     encoded
 }
 
+fn bencode_list(values: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut encoded = vec![b'l'];
+    for value in values {
+        encoded.extend_from_slice(&value);
+    }
+    encoded.push(b'e');
+    encoded
+}
+
 fn bencode_dict(mut entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
     entries.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut encoded = Vec::from([b'd']);
@@ -295,4 +469,8 @@ fn bencode_dict(mut entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
     }
     encoded.push(b'e');
     encoded
+}
+
+pub fn localhost_ipv6(port: u16) -> SocketAddr {
+    SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port)
 }

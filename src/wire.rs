@@ -336,14 +336,18 @@ mod tests {
     #[test]
     fn rejects_malformed_request_payload() {
         let bytes = [0, 0, 0, 5, 6, 0, 0, 0, 1];
-        let err = Message::read_from(&mut Cursor::new(bytes)).unwrap_err().to_string();
+        let err = Message::read_from(&mut Cursor::new(bytes))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("request payload"));
     }
 
     #[test]
     fn rejects_unknown_message_id() {
         let bytes = [0, 0, 0, 1, 99];
-        let err = Message::read_from(&mut Cursor::new(bytes)).unwrap_err().to_string();
+        let err = Message::read_from(&mut Cursor::new(bytes))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("unknown or malformed"));
     }
 }

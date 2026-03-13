@@ -19,6 +19,12 @@ pub struct PeerAvailability {
     have_count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct PeerAvailabilitySnapshot {
+    addr: SocketAddr,
+    availability: PeerAvailability,
+}
+
 #[derive(Debug)]
 pub struct PeerSessionSummary {
     pub addr: SocketAddr,
@@ -39,6 +45,13 @@ pub struct VerifiedPiece {
     pub piece_index: u32,
     pub data: Vec<u8>,
     pub block_count: usize,
+}
+
+#[derive(Debug)]
+pub enum PeerDownloadError {
+    PieceUnavailable { piece_index: u32, detail: String },
+    Retryable { piece_index: u32, detail: String },
+    Fatal { piece_index: u32, detail: String },
 }
 
 pub struct PeerSession {
@@ -102,31 +115,46 @@ impl PeerSession {
         self.availability.has_piece(piece_index)
     }
 
+    pub fn availability_snapshot(&self) -> PeerAvailabilitySnapshot {
+        PeerAvailabilitySnapshot {
+            addr: self.addr,
+            availability: self.availability.clone(),
+        }
+    }
+
     pub fn download_piece(
         &mut self,
         meta: &TorrentMeta,
         piece_index: u32,
-    ) -> Result<VerifiedPiece> {
+    ) -> std::result::Result<VerifiedPiece, PeerDownloadError> {
         if meta.piece_count() == 0 {
-            return Err(AppError::InvalidTorrent(
-                "torrent contains zero pieces".into(),
-            ));
+            return Err(PeerDownloadError::Fatal {
+                piece_index,
+                detail: "torrent contains zero pieces".into(),
+            });
         }
         if !self.has_piece(piece_index) {
-            self.refresh_until_piece_or_timeout(piece_index)?;
+            self.refresh_until_piece_or_timeout(piece_index)
+                .map_err(|err| classify_peer_error(piece_index, err))?;
         }
         if !self.has_piece(piece_index) {
-            return Err(AppError::PeerProtocol {
-                addr: self.addr,
-                message: format!("peer never advertised piece {piece_index}"),
+            return Err(PeerDownloadError::PieceUnavailable {
+                piece_index,
+                detail: format!("peer never advertised piece {piece_index}"),
             });
         }
 
-        self.ensure_interested()?;
-        self.ensure_unchoked(piece_index)?;
+        self.ensure_interested()
+            .map_err(|err| classify_peer_error(piece_index, err))?;
+        self.ensure_unchoked(piece_index)
+            .map_err(|err| classify_peer_error(piece_index, err))?;
 
-        let piece_size = meta.piece_size(piece_index)?;
-        let expected_hash = meta.piece_hash(piece_index)?;
+        let piece_size = meta
+            .piece_size(piece_index)
+            .map_err(|err| classify_peer_error(piece_index, err))?;
+        let expected_hash = meta
+            .piece_hash(piece_index)
+            .map_err(|err| classify_peer_error(piece_index, err))?;
         let mut piece_data = Vec::with_capacity(piece_size as usize);
         let mut block_count = 0usize;
         let mut begin = 0u32;
@@ -139,16 +167,17 @@ impl PeerSession {
                 length: request_length,
             }
             .write_to(&mut self.stream)
-            .map_err(|err| AppError::PeerProtocol {
-                addr: self.addr,
-                message: err.to_string(),
+            .map_err(|err| {
+                classify_peer_error(piece_index, peer_protocol_error(self.addr, err.to_string()))
             })?;
 
-            let block = self.wait_for_piece_block(piece_index, begin, request_length)?;
+            let block = self
+                .wait_for_piece_block(piece_index, begin, request_length)
+                .map_err(|err| classify_peer_error(piece_index, err))?;
             if block.len() != request_length as usize {
-                return Err(AppError::PeerProtocol {
-                    addr: self.addr,
-                    message: format!(
+                return Err(PeerDownloadError::Retryable {
+                    piece_index,
+                    detail: format!(
                         "peer returned {} bytes for a {} byte request",
                         block.len(),
                         request_length
@@ -162,9 +191,9 @@ impl PeerSession {
 
         let actual_hash: [u8; 20] = Sha1::digest(&piece_data).into();
         if actual_hash != expected_hash {
-            return Err(AppError::PeerProtocol {
-                addr: self.addr,
-                message: format!(
+            return Err(PeerDownloadError::Retryable {
+                piece_index,
+                detail: format!(
                     "piece {piece_index} failed SHA-1 verification (expected {}, got {})",
                     hex::encode(expected_hash),
                     hex::encode(actual_hash)
@@ -363,6 +392,20 @@ impl PeerSession {
     }
 }
 
+impl PeerAvailabilitySnapshot {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn has_piece(&self, piece_index: u32) -> bool {
+        self.availability.has_piece(piece_index)
+    }
+
+    pub fn is_known(&self) -> bool {
+        self.availability.bitfield.is_some() || self.availability.have_count > 0
+    }
+}
+
 impl PeerAvailability {
     fn has_any_pieces(&self) -> bool {
         self.have_count > 0
@@ -491,4 +534,37 @@ fn bitfield_has_piece(bitfield: &[u8], piece_index: u32) -> bool {
         .get(byte_index)
         .map(|byte| (byte & (1 << (7 - bit_index))) != 0)
         .unwrap_or(false)
+}
+
+fn peer_protocol_error(addr: SocketAddr, message: String) -> AppError {
+    AppError::PeerProtocol { addr, message }
+}
+
+fn classify_peer_error(piece_index: u32, err: AppError) -> PeerDownloadError {
+    match err {
+        AppError::PeerProtocol { message, .. }
+            if message.contains("never advertised piece")
+                || message.contains("did not unchoke before timeout")
+                || message.contains("timed out waiting for requested block")
+                || message.contains("did not receive requested block within message limit")
+                || message.contains("failed SHA-1 verification")
+                || message.contains("unexpected block")
+                || message.contains("block larger than requested")
+                || message.contains("returned")
+                || message.contains("piece index") =>
+        {
+            PeerDownloadError::Retryable {
+                piece_index,
+                detail: message,
+            }
+        }
+        AppError::PeerProtocol { message, .. } => PeerDownloadError::Fatal {
+            piece_index,
+            detail: message,
+        },
+        other => PeerDownloadError::Fatal {
+            piece_index,
+            detail: other.to_string(),
+        },
+    }
 }

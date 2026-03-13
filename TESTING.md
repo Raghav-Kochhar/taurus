@@ -25,8 +25,8 @@ It covers:
 The current client can only be expected to work with:
 
 - `.torrent` files
-- single-file torrents for disk output
-- HTTP/HTTPS trackers
+- single-file and multi-file torrents for disk output
+- HTTP/HTTPS and UDP trackers
 
 A safe manual validation flow is:
 
@@ -43,6 +43,10 @@ cargo run -- download ./example.torrent --out ./downloads
    - the output file is created
    - the final output content matches the expected file
 
+For a multi-file torrent, confirm the client creates `<out>/<torrent name>/...` and that each file under that tree matches the expected bytes.
+
+For a UDP-tracker torrent, confirm tracker discovery succeeds before peer download begins. If the torrent also contains HTTP trackers, the client may fall back across tracker candidates and still succeed.
+
 ## Optional manual interoperability checks
 
 These are useful, but intentionally not required by the repo test suite:
@@ -57,9 +61,7 @@ Use these to compare behavior and capture interoperability bugs against real imp
 
 Keep these in mind while interpreting failures:
 
-- no multi-file torrent output
 - no magnet support
-- no UDP tracker support
 - no resume support
 - no seeding support
 - limited swarm robustness compared with mature clients

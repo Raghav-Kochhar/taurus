@@ -27,7 +27,7 @@ fn run() -> Result<()> {
 
             let tracker = TrackerClient::new();
             let announce = TrackerAnnounce::for_torrent(&meta);
-            let response = tracker.announce(&meta.announce, &announce)?;
+            let response = tracker.announce_all(&meta, &announce)?;
 
             println!("{}", response.render_summary());
 
@@ -39,7 +39,7 @@ fn run() -> Result<()> {
 
             println!();
             println!("download_start: {} pieces", meta.piece_count());
-            let mut engine = DownloadEngine::new(meta, &response, announce.peer_id, &out)?;
+            let mut engine = DownloadEngine::new(meta, &response, announce, &out)?;
             engine.download_with_progress(|progress| {
                 println!();
                 println!("{progress}");

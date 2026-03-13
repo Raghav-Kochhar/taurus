@@ -266,7 +266,9 @@ mod tests {
 
     #[test]
     fn rejects_trailing_bytes() {
-        let err = parse_root_dict(b"d3:foo3:barejunk").unwrap_err().to_string();
+        let err = parse_root_dict(b"d3:foo3:barejunk")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("trailing bytes"));
     }
 
