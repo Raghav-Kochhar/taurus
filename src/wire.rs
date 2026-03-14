@@ -62,9 +62,7 @@ impl Handshake {
         bytes[20..28].copy_from_slice(&self.reserved);
         bytes[28..48].copy_from_slice(&self.info_hash);
         bytes[48..68].copy_from_slice(&self.peer_id);
-        writer
-            .write_all(&bytes)
-            .map_err(|err| AppError::InvalidTorrent(format!("failed to write handshake: {err}")))?;
+        writer.write_all(&bytes)?;
         Ok(())
     }
 
@@ -239,7 +237,7 @@ fn ensure_exact_len(bytes: &[u8], len: usize, field: &str) -> Result<()> {
 }
 
 fn map_io_as_bencode(err: io::Error) -> AppError {
-    AppError::InvalidBencode(format!("peer I/O failed: {err}"))
+    AppError::Io(err)
 }
 
 fn write_frame<W: Write>(writer: &mut W, id: Option<u8>, payload: &[u8]) -> Result<()> {

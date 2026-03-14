@@ -354,30 +354,22 @@ fn fetch_info_bytes(
 ) -> Result<Vec<u8>> {
     let mut failures = Vec::new();
     let mut metadata_size = None;
-    let mut piece_count = 0usize;
     let mut pieces = Vec::<Option<Vec<u8>>>::new();
 
-    for piece_index in 0usize.. {
-        if metadata_size.is_some() && piece_index >= piece_count {
-            break;
-        }
+    for peer in peers {
+        diagnostics.emit("magnet_peer_attempt", format!("peer={peer}"));
+        match connect_metadata_peer(*peer, info_hash, peer_id, metadata_size, diagnostics) {
+            Ok(mut connection) => {
+                if metadata_size.is_none() {
+                    metadata_size = Some(connection.handshake.metadata_size);
+                    let piece_count = connection
+                        .handshake
+                        .metadata_size
+                        .div_ceil(METADATA_BLOCK_SIZE);
+                    pieces.resize(piece_count, None);
+                }
 
-        let mut piece_downloaded = false;
-        for peer in peers {
-            diagnostics.emit(
-                "magnet_peer_attempt",
-                format!("peer={peer} piece={piece_index}"),
-            );
-            match connect_metadata_peer(*peer, info_hash, peer_id, metadata_size, diagnostics) {
-                Ok(mut connection) => {
-                    if metadata_size.is_none() {
-                        metadata_size = Some(connection.handshake.metadata_size);
-                        piece_count = connection
-                            .handshake
-                            .metadata_size
-                            .div_ceil(METADATA_BLOCK_SIZE);
-                        pieces.resize(piece_count, None);
-                    }
+                while let Some(piece_index) = next_missing_metadata_piece(&pieces) {
                     match request_metadata_piece(&mut connection, piece_index as i64, diagnostics) {
                         Ok(block) => {
                             diagnostics.emit(
@@ -390,8 +382,6 @@ fn fetch_info_bytes(
                                 ),
                             );
                             pieces[piece_index] = Some(block);
-                            piece_downloaded = true;
-                            break;
                         }
                         Err(err) => {
                             diagnostics.emit(
@@ -399,28 +389,19 @@ fn fetch_info_bytes(
                                 format!("peer={peer} piece={piece_index} error={err}"),
                             );
                             failures.push(format!("{peer} piece {piece_index}: {err}"));
+                            break;
                         }
                     }
                 }
-                Err(err) => {
-                    diagnostics.emit(
-                        "magnet_peer_failure",
-                        format!("peer={peer} piece={piece_index} error={err}"),
-                    );
-                    failures.push(format!("{peer} piece {piece_index}: {err}"));
+
+                if metadata_size.is_some() && pieces.iter().all(Option::is_some) {
+                    break;
                 }
             }
-        }
-
-        if metadata_size.is_none() {
-            break;
-        }
-        if !piece_downloaded {
-            return Err(AppError::MetadataFetchFailed(format!(
-                "failed to fetch metadata piece {} from any peer: {}",
-                piece_index,
-                failures.join("; ")
-            )));
+            Err(err) => {
+                diagnostics.emit("magnet_peer_failure", format!("peer={peer} error={err}"));
+                failures.push(format!("{peer}: {err}"));
+            }
         }
     }
 
@@ -448,6 +429,10 @@ fn fetch_info_bytes(
     }
 
     Ok(metadata)
+}
+
+fn next_missing_metadata_piece(pieces: &[Option<Vec<u8>>]) -> Option<usize> {
+    pieces.iter().position(Option::is_none)
 }
 
 fn connect_metadata_peer(
@@ -539,8 +524,7 @@ fn wait_for_metadata_handshake(
                 "magnet_metadata_wait",
                 format!("peer={addr} message={}", describe_message(&other)),
             ),
-            Err(AppError::InvalidBencode(message)) if is_timeout_message(&message) => continue,
-            Err(AppError::InvalidBencode(message)) if is_would_block_message(&message) => continue,
+            Err(err) if err.is_timeout() => continue,
             Err(err) => {
                 return Err(AppError::PeerProtocol {
                     addr,
@@ -591,8 +575,7 @@ fn wait_for_metadata_piece(
                 }
             }
             Ok(_) => {}
-            Err(AppError::InvalidBencode(message)) if is_timeout_message(&message) => continue,
-            Err(AppError::InvalidBencode(message)) if is_would_block_message(&message) => continue,
+            Err(err) if err.is_timeout() => continue,
             Err(err) => {
                 return Err(AppError::PeerProtocol {
                     addr,
@@ -730,16 +713,6 @@ fn describe_message(message: &Message) -> &'static str {
         Message::Port(_) => "port",
         Message::Extended { .. } => "extended",
     }
-}
-
-fn is_timeout_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("timed out")
-}
-
-fn is_would_block_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("would block") || lower.contains("resource temporarily unavailable")
 }
 
 #[cfg(test)]

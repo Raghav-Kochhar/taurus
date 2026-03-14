@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,8 @@ pub struct TestTempDir {
 }
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+const TEST_SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const TEST_SERVER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 
 pub fn build_single_file_torrent_bytes(
     announce_url: &str,
@@ -146,9 +149,10 @@ impl FakeTracker {
     fn with_body(body: Vec<u8>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let announce_url = format!("http://{addr}/announce");
         let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            if let Some((mut stream, _)) = accept_with_timeout(&listener, TEST_SERVER_TIMEOUT) {
                 let _ = read_http_request(&mut stream);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -178,10 +182,14 @@ impl FakeUdpTracker {
     pub fn success(peers: Vec<SocketAddr>) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(TEST_SERVER_POLL_INTERVAL))
+            .unwrap();
         let announce_url = format!("udp://{addr}/announce");
         let handle = thread::spawn(move || {
             let mut buffer = [0_u8; 2048];
-            if let Ok((len, remote)) = socket.recv_from(&mut buffer)
+            if let Some((len, remote)) =
+                recv_from_with_timeout(&socket, &mut buffer, TEST_SERVER_TIMEOUT)
                 && len >= 16
             {
                 let transaction_id =
@@ -193,7 +201,8 @@ impl FakeUdpTracker {
                 let _ = socket.send_to(&response, remote);
             }
 
-            if let Ok((len, remote)) = socket.recv_from(&mut buffer)
+            if let Some((len, remote)) =
+                recv_from_with_timeout(&socket, &mut buffer, TEST_SERVER_TIMEOUT)
                 && len >= 98
             {
                 let transaction_id =
@@ -256,8 +265,9 @@ impl FakePeer {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            if let Some((mut stream, _)) = accept_with_timeout(&listener, TEST_SERVER_TIMEOUT) {
                 let _ = serve_peer(
                     &mut stream,
                     &piece_data,
@@ -341,7 +351,7 @@ impl FakeWebSeed {
                         let _ = stream.write_all(&body);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(std::time::Duration::from_millis(25));
+                        thread::sleep(TEST_SERVER_POLL_INTERVAL);
                     }
                     Err(_) => break,
                 }
@@ -507,6 +517,46 @@ fn build_torrent_bytes(
     }
 
     bencode_dict(root_entries)
+}
+
+fn accept_with_timeout(
+    listener: &TcpListener,
+    timeout: std::time::Duration,
+) -> Option<(TcpStream, SocketAddr)> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < timeout {
+        match listener.accept() {
+            Ok(connection) => return Some(connection),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(TEST_SERVER_POLL_INTERVAL);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn recv_from_with_timeout(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+    timeout: std::time::Duration,
+) -> Option<(usize, SocketAddr)> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < timeout {
+        match socket.recv_from(buffer) {
+            Ok(result) => return Some(result),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(TEST_SERVER_POLL_INTERVAL);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn serve_peer(

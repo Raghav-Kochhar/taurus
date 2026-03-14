@@ -292,9 +292,7 @@ impl PeerSession {
                         break;
                     }
                 }
-                Err(AppError::InvalidBencode(message))
-                    if is_timeout_message(&message) || is_would_block_message(&message) =>
-                {
+                Err(err) if err.is_timeout() => {
                     break;
                 }
                 Err(err) => {
@@ -316,9 +314,7 @@ impl PeerSession {
             }
             match Message::read_from(&mut self.stream) {
                 Ok(message) => self.handle_message(message),
-                Err(AppError::InvalidBencode(message))
-                    if is_timeout_message(&message) || is_would_block_message(&message) =>
-                {
+                Err(err) if err.is_timeout() => {
                     continue;
                 }
                 Err(err) => {
@@ -359,9 +355,7 @@ impl PeerSession {
                         return Ok(());
                     }
                 }
-                Err(AppError::InvalidBencode(message))
-                    if is_timeout_message(&message) || is_would_block_message(&message) =>
-                {
+                Err(err) if err.is_timeout() => {
                     continue;
                 }
                 Err(err) => {
@@ -427,9 +421,7 @@ impl PeerSession {
                     }
                     other => self.handle_message(other),
                 },
-                Err(AppError::InvalidBencode(message))
-                    if is_timeout_message(&message) || is_would_block_message(&message) =>
-                {
+                Err(err) if err.is_timeout() => {
                     continue;
                 }
                 Err(err) => {
@@ -603,16 +595,6 @@ impl VerifiedPiece {
         let _ = writeln!(&mut summary, "piece_verified: yes");
         summary.trim_end().to_owned()
     }
-}
-
-fn is_timeout_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("timed out")
-}
-
-fn is_would_block_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("would block") || lower.contains("resource temporarily unavailable")
 }
 
 fn bitfield_has_piece(bitfield: &[u8], piece_index: u32) -> bool {

@@ -434,7 +434,8 @@ fn stalled_peer_falls_back_to_web_seed() {
     );
     let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
     let mut announce = TrackerAnnounce::for_torrent(&meta);
-    announce.port = ephemeral_port();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    announce.port = listener.local_addr().unwrap().port();
     let response = TrackerResponse {
         interval: Some(60),
         peers: vec![stalled_peer.addr],
@@ -443,7 +444,15 @@ fn stalled_peer_falls_back_to_web_seed() {
     };
     let temp = temp_dir();
 
-    let mut engine = DownloadEngine::new(meta, &response, announce, temp.path()).unwrap();
+    let mut engine = DownloadEngine::new_with_reserved_listener(
+        meta,
+        &response,
+        announce,
+        temp.path(),
+        Some(listener),
+        Diagnostics::disabled(),
+    )
+    .unwrap();
     engine.download_with_progress(|_| {}).unwrap();
 
     assert_eq!(
@@ -552,7 +561,8 @@ fn inbound_peer_is_accepted_and_download_completes() {
         build_single_file_torrent_bytes("http://tracker.test/announce", "inbound.bin", 4, &data);
     let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
     let mut announce = TrackerAnnounce::for_torrent(&meta);
-    announce.port = ephemeral_port();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    announce.port = listener.local_addr().unwrap().port();
     let response = TrackerResponse {
         interval: Some(60),
         peers: vec![],
@@ -567,7 +577,15 @@ fn inbound_peer_is_accepted_and_download_completes() {
         meta.info_hash,
     );
 
-    let mut engine = DownloadEngine::new(meta, &response, announce, temp.path()).unwrap();
+    let mut engine = DownloadEngine::new_with_reserved_listener(
+        meta,
+        &response,
+        announce,
+        temp.path(),
+        Some(listener),
+        Diagnostics::disabled(),
+    )
+    .unwrap();
     engine.download_with_progress(|_| {}).unwrap();
 
     assert_eq!(fs::read(temp.path().join("inbound.bin")).unwrap(), data);
@@ -580,7 +598,8 @@ fn inbound_peer_with_wrong_info_hash_is_rejected_cleanly() {
         build_single_file_torrent_bytes("http://tracker.test/announce", "reject.bin", 4, &data);
     let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
     let mut announce = TrackerAnnounce::for_torrent(&meta);
-    announce.port = ephemeral_port();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    announce.port = listener.local_addr().unwrap().port();
     let response = TrackerResponse {
         interval: Some(60),
         peers: vec![],
@@ -598,11 +617,18 @@ fn inbound_peer_with_wrong_info_hash_is_rejected_cleanly() {
         meta.info_hash,
     );
 
-    let err = DownloadEngine::new(meta, &response, announce, temp.path())
-        .unwrap()
-        .download_with_progress(|_| {})
-        .unwrap_err()
-        .to_string();
+    let err = DownloadEngine::new_with_reserved_listener(
+        meta,
+        &response,
+        announce,
+        temp.path(),
+        Some(listener),
+        Diagnostics::disabled(),
+    )
+    .unwrap()
+    .download_with_progress(|_| {})
+    .unwrap_err()
+    .to_string();
 
     assert!(!err.is_empty());
 }
@@ -681,17 +707,18 @@ fn seed_server_serves_completed_piece() {
     let temp = temp_dir();
     let output = DiskWriter::prepare_output(&meta, temp.path()).unwrap();
     DiskWriter::write_verified_piece(&output, &meta, 0, &data).unwrap();
-    let seed_port = ephemeral_port();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let seed_port = listener.local_addr().unwrap().port();
     let seed_meta = meta.clone();
     let seed_out = temp.path().to_path_buf();
     let peer_id = announce.peer_id;
 
     let handle = thread::spawn(move || {
-        SeedServer::serve_for_duration(
+        SeedServer::serve_with_listener(
             seed_meta,
             &seed_out,
             peer_id,
-            seed_port,
+            listener,
             Duration::from_secs(2),
             Diagnostics::enabled(),
         )
@@ -738,13 +765,6 @@ fn seed_server_serves_completed_piece() {
 
     drop(stream);
     handle.join().unwrap();
-}
-
-fn ephemeral_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
 }
 
 fn connect_with_retry(port: u16) -> std::io::Result<TcpStream> {

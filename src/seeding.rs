@@ -30,6 +30,17 @@ impl SeedServer {
                 path: out_dir.to_path_buf(),
                 source,
             })?;
+        Self::serve_with_listener(meta, out_dir, peer_id, listener, duration, diagnostics)
+    }
+
+    pub fn serve_with_listener(
+        meta: TorrentMeta,
+        out_dir: &Path,
+        peer_id: [u8; 20],
+        listener: TcpListener,
+        duration: Duration,
+        diagnostics: Diagnostics,
+    ) -> Result<()> {
         listener
             .set_nonblocking(true)
             .map_err(|source| AppError::PrepareOutputPath {
@@ -178,9 +189,7 @@ fn serve_peer(
                 | Message::Piece { .. }
                 | Message::Extended { .. },
             ) => {}
-            Err(AppError::InvalidBencode(message))
-                if message.contains("timed out") || message.contains("would block") =>
-            {
+            Err(err) if err.is_timeout() => {
                 break;
             }
             Err(err) => {

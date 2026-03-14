@@ -7,6 +7,8 @@ pub type Result<T> = std::result::Result<T, AppError>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
     #[error("failed to read torrent file {path:?}: {source}")]
     ReadTorrentFile {
         path: PathBuf,
@@ -82,4 +84,17 @@ pub enum AppError {
         url: String,
         status: reqwest::StatusCode,
     },
+}
+
+impl AppError {
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )
+        )
+    }
 }

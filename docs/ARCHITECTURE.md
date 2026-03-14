@@ -454,7 +454,7 @@ A reasonable starting dependency set is:
 - `bytes` for efficient message buffers
 - `reqwest` for HTTP tracker requests
 - `sha1` for piece verification
-- `bendy` or another solid bencode crate for torrent parsing
+- a small in-tree bencode implementation for torrent parsing and exact `info_hash` control
 - `thiserror` for structured errors
 - `tracing` for logging and diagnostics
 
