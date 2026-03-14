@@ -46,7 +46,7 @@ Subsystem:
 
 Evidence:
 - Live public-swarm tests already show the client works on several torrents.
-- We still lack an A/B baseline when `torrent-cli` fails but a mature client succeeds.
+- We still lack an A/B baseline when `taurus` fails but a mature client succeeds.
 
 Why it matters:
 - This is the fastest path to separating protocol bugs from torrent/swarm quality issues.
@@ -72,7 +72,7 @@ Evidence:
 
 Next work:
 - Add one more small legal multi-file torrent to the documented matrix.
-- Record expected behavior and known caveats in `TESTING.md`.
+- Record expected behavior and known caveats in [TESTING.md](./TESTING.md).
 
 ## P2
 
@@ -122,20 +122,16 @@ Subsystem:
 - missing protocol features
 
 Not implemented:
-- magnet links
-- metadata exchange
 - DHT
 - PEX
 - uTP
 - encryption
-- resume
-- seeding
 
 Implication:
 - When torrents rely on these capabilities for discovery, recovery, or compatibility, failure is expected.
 
-Expected first feature after validation:
-- resume support
+Expected next feature focus after validation:
+- stronger peer-only magnet metadata retrieval
 
 ## Classification template
 

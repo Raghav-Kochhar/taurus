@@ -35,7 +35,7 @@ impl WebSeedClient {
         }
 
         let http = Client::builder()
-            .user_agent("torrent-cli/0.1")
+            .user_agent("taurus/0.1")
             .timeout(WEBSEED_TIMEOUT)
             .build()
             .expect("web seed HTTP client should build");

@@ -2,19 +2,19 @@ use std::net::TcpListener;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use torrent_cli::cli::{self, Command};
-use torrent_cli::diagnostics::Diagnostics;
-use torrent_cli::engine::DownloadEngine;
-use torrent_cli::error::Result;
-use torrent_cli::magnet::MagnetLink;
-use torrent_cli::seeding::SeedServer;
-use torrent_cli::torrent::TorrentMeta;
-use torrent_cli::tracker::{TrackerAnnounce, TrackerClient};
+use taurus::cli::{self, Command};
+use taurus::diagnostics::Diagnostics;
+use taurus::engine::DownloadEngine;
+use taurus::error::Result;
+use taurus::magnet::MagnetLink;
+use taurus::seeding::SeedServer;
+use taurus::torrent::TorrentMeta;
+use taurus::tracker::{TrackerAnnounce, TrackerClient};
 
 const DEFAULT_LISTEN_PORT: u16 = 6881;
 
 struct DownloadBootstrap {
-    response: torrent_cli::tracker::TrackerResponse,
+    response: taurus::tracker::TrackerResponse,
     announce: TrackerAnnounce,
     inbound_listener: Option<TcpListener>,
 }

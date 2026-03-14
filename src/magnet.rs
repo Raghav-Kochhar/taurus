@@ -229,7 +229,7 @@ impl MagnetLink {
         }
 
         let http = Client::builder()
-            .user_agent("torrent-cli/0.1")
+            .user_agent("taurus/0.1")
             .timeout(Duration::from_secs(15))
             .build()
             .expect("magnet exact source client should build");

@@ -1,8 +1,8 @@
-# Testing torrent-cli
+# Testing taurus
 
 ## Validation model
 
-`torrent-cli` uses a three-layer validation model.
+`taurus` uses a three-layer validation model.
 
 Layer 1: repo-contained correctness
 - Run `cargo test` as the fast deterministic baseline.
@@ -97,7 +97,7 @@ Suggested workflow:
 2. Generate a local multi-file torrent with `mktorrent`.
 3. Start the local tracker.
 4. Seed both torrents with `transmission-cli`.
-5. Run `torrent-cli` against the same `.torrent` with `--verbose`.
+5. Run `taurus` against the same `.torrent` with `--verbose`.
 4. Confirm:
    - announce succeeds
    - peers are discovered
@@ -108,21 +108,21 @@ Suggested workflow:
 Concrete command outline:
 
 ```bash
-mkdir -p /tmp/torrent-cli-lab/multi
-printf 'hello from torrent-cli\n' > /tmp/torrent-cli-lab/sample.txt
-printf 'part-a\n' > /tmp/torrent-cli-lab/multi/a.txt
-printf 'part-b\n' > /tmp/torrent-cli-lab/multi/b.txt
+mkdir -p /tmp/taurus-lab/multi
+printf 'hello from taurus\n' > /tmp/taurus-lab/sample.txt
+printf 'part-a\n' > /tmp/taurus-lab/multi/a.txt
+printf 'part-b\n' > /tmp/taurus-lab/multi/b.txt
 
-mktorrent -a http://127.0.0.1:6969/announce -o /tmp/torrent-cli-lab/sample.torrent /tmp/torrent-cli-lab/sample.txt
-mktorrent -a http://127.0.0.1:6969/announce -o /tmp/torrent-cli-lab/multi.torrent /tmp/torrent-cli-lab/multi
+mktorrent -a http://127.0.0.1:6969/announce -o /tmp/taurus-lab/sample.torrent /tmp/taurus-lab/sample.txt
+mktorrent -a http://127.0.0.1:6969/announce -o /tmp/taurus-lab/multi.torrent /tmp/taurus-lab/multi
 
 opentracker -p 6969 -P 127.0.0.1:6969
 
-transmission-cli /tmp/torrent-cli-lab/sample.torrent
-transmission-cli /tmp/torrent-cli-lab/multi.torrent
+transmission-cli /tmp/taurus-lab/sample.torrent
+transmission-cli /tmp/taurus-lab/multi.torrent
 
-cargo run -- download /tmp/torrent-cli-lab/sample.torrent --out /tmp/torrent-cli-out --verbose
-cargo run -- download /tmp/torrent-cli-lab/multi.torrent --out /tmp/torrent-cli-out --verbose
+cargo run -- download /tmp/taurus-lab/sample.torrent --out /tmp/taurus-out --verbose
+cargo run -- download /tmp/taurus-lab/multi.torrent --out /tmp/taurus-out --verbose
 ```
 
 Ubuntu `opentracker` note:
@@ -174,13 +174,13 @@ def info_slice(raw):
     raise RuntimeError('missing info dictionary')
 
 entries = []
-for path in [Path('/tmp/torrent-cli-lab/sample.torrent'), Path('/tmp/torrent-cli-lab/multi.torrent')]:
+for path in [Path('/tmp/taurus-lab/sample.torrent'), Path('/tmp/taurus-lab/multi.torrent')]:
     entries.append(hashlib.sha1(info_slice(path.read_bytes())).hexdigest())
 
-Path('/tmp/torrent-cli-lab/whitelist.txt').write_text(''.join(f'{entry}\\n' for entry in entries))
+Path('/tmp/taurus-lab/whitelist.txt').write_text(''.join(f'{entry}\\n' for entry in entries))
 PY
 
-opentracker -d /tmp/torrent-cli-lab -w whitelist.txt -i 127.0.0.1 -p 48171 -P 48171
+opentracker -d /tmp/taurus-lab -w whitelist.txt -i 127.0.0.1 -p 48171 -P 48171
 ```
 
 What to compare:
@@ -253,15 +253,15 @@ Confirm:
 ### Local harness comparison
 
 Run the same `.torrent` in:
-- `torrent-cli`
+- `taurus`
 - Transmission
 
 Collect:
-- `torrent-cli --verbose` output
+- `taurus --verbose` output
 - tracker logs if using a local tracker
 - Transmission session or console logs if available
 
-If Transmission makes progress and `torrent-cli` does not, classify the gap before coding:
+If Transmission makes progress and `taurus` does not, classify the gap before coding:
 - tracker interoperability
 - peer session behavior
 - scheduler behavior
@@ -282,14 +282,13 @@ If Transmission makes progress and `torrent-cli` does not, classify the gap befo
 ## Current unsupported areas
 
 Keep these in mind while interpreting failures:
-- no magnet support
-- no metadata exchange
+- magnet support exists, but peer-only bootstrap is still less reliable than mature clients
 - no DHT
 - no PEX
 - no uTP
 - no encryption
-- no resume support
-- no seeding support
+- resume support is basic and based on re-verifying on-disk pieces
+- seeding support is basic and bounded by `--seed-seconds`
 - limited swarm robustness compared with mature clients
 
 ## Acceptance checklist for future interop work
@@ -298,4 +297,4 @@ When adding or changing interoperability behavior, the bar is:
 - `cargo test` still passes
 - the new behavior is either covered by a regression test or documented as manual-only
 - every public smoke test either succeeds or fails with an explained, logged reason
-- new failures are written down in `INTEROP_BACKLOG.md` instead of left as ad hoc notes
+- new failures are written down in [INTEROP_BACKLOG.md](./INTEROP_BACKLOG.md) instead of left as ad hoc notes

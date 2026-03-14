@@ -1,8 +1,8 @@
-# torrent-cli Architecture
+# taurus Architecture
 
 ## Document purpose
 
-This document captures the initial architecture for `torrent-cli`, a barebones BitTorrent client implemented as a Rust CLI application.
+This document captures the architecture for `taurus`, a BitTorrent client implemented as a Rust CLI application.
 
 It exists to answer four questions before implementation grows:
 
@@ -15,7 +15,7 @@ This is a living document. It should be updated when the design changes in a mea
 
 ## Project summary
 
-`torrent-cli` aims to be the smallest real torrent client that is still architecturally sound.
+`taurus` aims to be the smallest real torrent client that is still architecturally sound.
 
 The first version is not trying to compete with mature torrent clients. It is trying to:
 
@@ -80,17 +80,14 @@ This matters because torrent clients become complex quickly. The biggest risk is
 - Separate protocol boundaries cleanly so future features can be added incrementally.
 - Make the MVP usable from a terminal without requiring any UI beyond text output.
 
-## Non-goals for the first version
+## Non-goals for the current scope
 
-These are explicitly out of scope for the initial implementation:
+These are explicitly out of scope for the current implementation:
 
-- magnet links
 - DHT
 - peer exchange (PEX)
 - uTP
 - protocol encryption
-- resume support
-- upload-heavy seeding logic after completion
 - rate limiting
 - advanced peer selection strategies
 - rich TUI or GUI output
@@ -100,7 +97,7 @@ These are explicitly out of scope for the initial implementation:
 
 If a design decision helps one of these future features without complicating the MVP, we should preserve that option. If it makes the MVP harder, it should be deferred.
 
-## MVP definition
+## Core downloader definition
 
 The minimum viable product should support the following end-to-end flow:
 
@@ -119,29 +116,29 @@ The minimum viable product should support the following end-to-end flow:
 13. Write verified data to disk.
 14. Print progress and completion status to the terminal.
 
-## Initial constraints
+## Current constraints
 
-To keep the implementation realistic and small, the first version should intentionally limit scope:
+To keep the implementation realistic and maintainable, the current implementation intentionally limits scope:
 
-- `.torrent` files only
 - HTTP and UDP trackers only
 - TCP peers only
-- basic progress logging only
-- sequential or otherwise simple piece selection
+- basic text progress logging
+- simple scheduling and recovery policies compared with mature clients
 - single output process with no background daemon
 
-We should still keep the implementation intentionally conservative:
+Even with recent improvements, `taurus` is still intentionally conservative:
 
-- `.torrent` files only
-- no magnet links, DHT, PEX, uTP, encryption, resume, or seeding
-- piece-level scheduling before any block-pipelining optimization
+- magnet support exists, but peer-only magnet bootstrap remains less reliable than mature clients
+- no DHT, PEX, uTP, or encryption
+- resume support is basic and based on re-verifying on-disk pieces
+- seeding support is basic and bounded by `--seed-seconds`
 
 ## User experience target
 
 The first command shape should stay simple. A likely initial interface is:
 
 ```bash
-torrent-cli download ./ubuntu.torrent --out ./downloads
+taurus download ./ubuntu.torrent --out ./downloads
 ```
 
 A minimal expected UX:

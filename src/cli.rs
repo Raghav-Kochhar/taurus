@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
-#[command(name = "torrent-cli")]
+#[command(name = "taurus")]
 #[command(about = "A barebones BitTorrent client implemented in Rust")]
 pub struct Cli {
     #[command(subcommand)]

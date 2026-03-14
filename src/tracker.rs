@@ -119,7 +119,7 @@ impl TrackerResponse {
 impl TrackerClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .user_agent("torrent-cli/0.1")
+            .user_agent("taurus/0.1")
             .build()
             .expect("tracker HTTP client should build");
         Self { http }

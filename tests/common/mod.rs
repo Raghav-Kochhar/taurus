@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
-use torrent_cli::wire::{Handshake, Message};
+use taurus::wire::{Handshake, Message};
 
 #[derive(Clone)]
 pub enum PeerBehavior {
@@ -117,7 +117,7 @@ pub fn temp_dir() -> TestTempDir {
         .as_millis();
     let unique = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "torrent-cli-tests-{}-{}-{}",
+        "taurus-tests-{}-{}-{}",
         std::process::id(),
         millis,
         unique,

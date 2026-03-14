@@ -14,15 +14,15 @@ use common::{
     build_single_file_torrent_bytes, build_single_file_torrent_with_webseeds, localhost_ipv6,
     piece_slices, temp_dir,
 };
-use torrent_cli::diagnostics::Diagnostics;
-use torrent_cli::disk::DiskWriter;
-use torrent_cli::engine::DownloadEngine;
-use torrent_cli::peer::PeerSession;
-use torrent_cli::pieces::PieceTracker;
-use torrent_cli::seeding::SeedServer;
-use torrent_cli::torrent::TorrentMeta;
-use torrent_cli::tracker::{TrackerAnnounce, TrackerClient, TrackerResponse};
-use torrent_cli::wire::{Handshake, Message};
+use taurus::diagnostics::Diagnostics;
+use taurus::disk::DiskWriter;
+use taurus::engine::DownloadEngine;
+use taurus::peer::PeerSession;
+use taurus::pieces::PieceTracker;
+use taurus::seeding::SeedServer;
+use taurus::torrent::TorrentMeta;
+use taurus::tracker::{TrackerAnnounce, TrackerClient, TrackerResponse};
+use taurus::wire::{Handshake, Message};
 
 #[test]
 fn tracker_announce_succeeds_against_fake_tracker() {
